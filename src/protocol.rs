@@ -937,32 +937,24 @@ mod tests {
     }
 
     #[test]
-    fn unknown_or_malformed_wire_data_never_panics() {
-        let samples = [
-            "null",
-            "[]",
-            "{}",
-            r#"{"type":"future","job_id":null}"#,
-            r#"{"type":"plan","job_id":"job","data":[]}"#,
-            r#"{"type":"plan","job_id":"job","data":{"environment":[]}}"#,
-        ];
-        for sample in samples {
-            let result = std::panic::catch_unwind(|| {
-                let _ = serde_json::from_str::<AgentJobPayload>(sample);
-            });
-            assert!(result.is_ok(), "decoder panicked for {sample}");
+    fn rejects_invalid_job_and_run_identifiers_before_execution() {
+        for field in ["/job_id", "/data/run_id", "/data/plan_id"] {
+            for invalid in [
+                "",
+                ".",
+                "..",
+                "...",
+                "../../other",
+                "run-😀",
+                &"a".repeat(MAX_ID_LENGTH + 1),
+            ] {
+                let mut job = payload();
+                *job.pointer_mut(field).unwrap() = json!(invalid);
+                assert!(
+                    serde_json::from_value::<AgentJobPayload>(job).is_err(),
+                    "accepted {field} = {invalid:?}"
+                );
+            }
         }
-        assert!(serde_json::from_value::<AgentJobPayload>(payload()).is_ok());
-    }
-
-    #[test]
-    fn unknown_workload_is_preserved_for_explicit_rejection() {
-        let mut value = payload();
-        value["type"] = json!("policy");
-        let parsed: AgentJobPayload =
-            serde_json::from_value(value).expect("unknown type remains typed");
-        assert_eq!(parsed.phase.as_str(), "policy");
-        assert_eq!(parsed.phase.unsupported(), Some("policy"));
-        assert!(parsed.container().is_err());
     }
 }

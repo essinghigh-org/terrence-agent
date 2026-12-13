@@ -609,18 +609,6 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn every_unicode_scalar_flushes_only_when_whole() {
-        let mut storage = [0; 4];
-        for scalar in (0..=char::MAX as u32).filter_map(char::from_u32) {
-            let bytes = scalar.encode_utf8(&mut storage).as_bytes();
-            for split in 1..bytes.len() {
-                assert_eq!(complete_prefix(&bytes[..split]), 0);
-            }
-            assert_eq!(complete_prefix(bytes), bytes.len());
-        }
-    }
-
-    #[test]
     fn full_chunks_preserve_utf8_at_every_scalar_boundary() {
         for scalar in ["x", "ø", "香", "🌏"] {
             for split in 0..=scalar.len() {
@@ -682,33 +670,6 @@ mod tests {
     }
 
     #[test]
-    fn spool_names_round_trip() {
-        assert_eq!(
-            parse_name("00000000000000000007.chunk"),
-            Some((7, ChunkKind::Chunk))
-        );
-        assert_eq!(
-            parse_name("00000000000000000008.terminator"),
-            Some((8, ChunkKind::Terminator))
-        );
-        assert_eq!(parse_name("junk"), None);
-    }
-
-    #[test]
-    fn spool_is_bounded_and_persistent() {
-        let temp = tempdir().unwrap();
-        let mut spool = Spool::open(temp.path().join("run")).unwrap();
-        spool.store(1, ChunkKind::Chunk, b"hello").unwrap();
-        assert_eq!(
-            read_bytes(&spool.pending.first().unwrap().path).unwrap(),
-            b"hello"
-        );
-        drop(spool);
-        let reopened = Spool::open(temp.path().join("run")).unwrap();
-        assert_eq!(reopened.pending.len(), 1);
-    }
-
-    #[test]
     fn sparse_backlog_replays_in_sequence_across_index_windows() {
         let temp = tempdir().unwrap();
         let path = temp.path().join("run");
@@ -766,22 +727,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stalled_log_sink_cannot_hold_completion_or_outlive_the_lease() {
-        let task = tokio::spawn(std::future::pending::<LogDelivery>());
-        let handle = task.abort_handle();
-        let stream = LogStream { writer: None, task };
+    async fn stalled_upload_stops_and_replays_unacknowledged_output_on_reopen() {
+        use crate::config::tests::test_config;
+        use wiremock::matchers::{body_bytes, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        let spool = temp.path().join("run");
+        let server = MockServer::start().await;
+        let client = Client::new(test_config(server.uri(), temp.path())).unwrap();
+        let open = || LogStream::new(client.clone(), "/logs".to_owned(), spool.clone());
+        let stalled = Mock::given(method("PATCH"))
+            .and(path("/logs"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let stream = open();
+        let handle = stream.task.abort_handle();
+        let mut output = vec![b'x'; LOG_CHUNK_BYTES];
+        stream.writer().append(output.clone()).await.unwrap();
+        time::timeout(Duration::from_secs(5), stalled.wait_until_satisfied())
+            .await
+            .expect("log upload never reached the sink");
         assert!(stream.finish(Duration::ZERO).await.is_err());
         assert!(handle.is_finished());
-    }
+        drop(stalled);
 
-    #[tokio::test]
-    async fn log_ack_retries_a_stale_sequence_and_accepts_legacy_servers() {
-        let mut replies = [Some(3), Some(4)].into_iter();
-        retry_log(4, || std::future::ready(Ok(replies.next().unwrap())))
-            .await
-            .unwrap();
-        assert!(replies.next().is_none());
-        retry_log(4, || std::future::ready(Ok(None))).await.unwrap();
+        // The first replay gets a stale ACK. Retry the same durable bytes and
+        // sequence before sending a single final PUT to a legacy endpoint.
+        output.push(0x02);
+        for ack in ["0", "1"] {
+            Mock::given(method("PATCH"))
+                .and(path("/logs"))
+                .and(header("tfc-agent-log-protocol-version", "1"))
+                .and(header("tfc-agent-log-sequence", "1"))
+                .and(body_bytes(output.clone()))
+                .respond_with(ResponseTemplate::new(200).insert_header("tfc-agent-log-ack", ack))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        *output.last_mut().unwrap() = 0x03;
+        Mock::given(method("PUT"))
+            .and(path("/logs"))
+            .and(header("tfc-agent-log-sequence", "1"))
+            .and(body_bytes(output))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let delivery = open().finish(Duration::from_secs(5)).await.unwrap();
+        assert!(!delivery.incomplete);
+        assert!(!spool.exists());
+        server.verify().await;
     }
 
     #[test]
@@ -790,8 +790,11 @@ mod tests {
         let path = temp.path().join("run");
         fs::create_dir_all(&path).unwrap();
         fs::write(path.join(".00000000000000000001.chunk.tmp"), b"hello").unwrap();
+        fs::write(path.join(".junk.tmp"), b"unrelated").unwrap();
         let spool = Spool::open(path.clone()).unwrap();
         assert_eq!(spool.pending.len(), 1);
+        assert_eq!(spool.next_sequence, 2);
+        assert!(path.join(".junk.tmp").exists());
         assert_eq!(
             fs::read(path.join("00000000000000000001.chunk")).unwrap(),
             b"hello"

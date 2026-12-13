@@ -346,93 +346,92 @@ async fn wait_for_exit(child: &mut Child, timeout: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, SecretString};
+    use crate::config::tests::test_config;
     use std::time::Duration;
     use tempfile::tempdir;
 
-    fn config(root: &Path) -> Config {
-        Config {
-            address: "https://example.test".to_owned(),
-            token: SecretString::new("token").unwrap(),
-            token_file: None,
-            display_name: "agent".to_owned(),
-            hostname: "agent-host".to_owned(),
-            instance_id: "11111111-1111-4111-8111-111111111111".to_owned(),
-            session_id: "22222222-2222-4222-8222-222222222222".to_owned(),
-            data_dir: root.to_path_buf(),
-            cache_dir: root.join("cache"),
-            single: false,
-            sandbox: false,
-            check_interval: Duration::from_secs(1),
-            log_level: "info".to_owned(),
-            log_json: false,
-            accept: "plan,apply".to_owned(),
-            max_parallelism: 64,
-            terraform_path: None,
-            tofu_path: None,
-            landlock_runner: None,
-        }
-    }
-
     #[test]
-    fn discovers_no_runner_without_installation() {
+    fn required_sandbox_cannot_fall_back_to_plain_execution() {
         let root = tempdir().unwrap();
-        let mut config = config(root.path());
-        config.landlock_runner = Some(PathBuf::from("/does/not/exist"));
+        let mut config = test_config("https://example.test", root.path());
+        config.sandbox = true;
+        config.landlock_runner = Some(root.path().join("missing"));
         let sandbox = Sandbox::new(&config);
         assert!(!sandbox.enabled());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn terminate_child_stops_the_entire_process_group() {
-        let mut command = Command::new("/bin/sh");
-        command
-            .arg("-c")
-            .arg("sleep 30 & wait")
-            .process_group(0)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let mut child = command.spawn().unwrap();
-
-        terminate_child(&mut child).await;
-
-        assert!(child.try_wait().unwrap().is_some());
+        assert!(
+            sandbox
+                .choose_command(
+                    &config,
+                    Path::new("/bin/sh"),
+                    &[],
+                    root.path(),
+                    root.path(),
+                    &[]
+                )
+                .is_err()
+        );
     }
 
     #[tokio::test]
-    async fn subprocess_stdin_is_null() {
+    async fn subprocess_uses_job_directories_and_no_interactive_input() {
         let root = tempdir().unwrap();
-        let sandbox = Sandbox::new(&config(root.path()));
+        let sandbox = Sandbox::new(&test_config("https://example.test", root.path()));
+        let script = r#"test "$HOME" = "$PWD" && test "$TMPDIR" = "$PWD/tmp" &&
+            test -d "$TMPDIR" && test "$TF_IN_AUTOMATION" = 1 &&
+            test /dev/stdin -ef /dev/null"#;
         let mut command = sandbox
             .plain_command(
                 Path::new("/bin/sh"),
-                &["-c".to_owned(), "cat >/dev/null; printf done".to_owned()],
+                &["-c".to_owned(), script.to_owned()],
                 root.path(),
                 root.path(),
                 &[],
             )
             .unwrap();
-        let output = command.output().await.unwrap();
-        assert!(output.status.success());
-        assert_eq!(output.stdout, b"done");
+        assert!(command.status().await.unwrap().success());
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn termination_escalates_and_reaps_process_group() {
-        let mut command = Command::new("/bin/sh");
-        command
-            .arg("-c")
-            .arg("trap '' INT TERM; sleep 30")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .process_group(0);
-        let mut child = command.spawn().unwrap();
-        let started = tokio::time::Instant::now();
-        terminate_child(&mut child).await;
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert!(child.try_wait().unwrap().is_some());
+    async fn termination_interrupts_the_parent_then_stops_a_stubborn_descendant() {
+        use tokio::io::AsyncReadExt;
+        use tokio::time::timeout;
+
+        let root = tempdir().unwrap();
+        let sandbox = Sandbox::new(&test_config("https://example.test", root.path()));
+        // The descendant keeps the stdout pipe open even after its parent exits.
+        let script = r#"
+            trap 'printf stopping; exit 0' INT TERM
+            (trap '' INT TERM; printf ready; exec sleep 15) &
+            wait
+        "#;
+        let mut command = sandbox
+            .plain_command(
+                Path::new("/bin/sh"),
+                &["-c".to_owned(), script.to_owned()],
+                root.path(),
+                root.path(),
+                &[],
+            )
+            .unwrap();
+        let mut child = command.kill_on_drop(true).spawn().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut ready = [0; 5];
+        timeout(Duration::from_secs(5), stdout.read_exact(&mut ready))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&ready, b"ready");
+
+        timeout(Duration::from_secs(5), terminate_child(&mut child))
+            .await
+            .unwrap();
+        assert!(child.try_wait().unwrap().unwrap().success());
+        let mut output = String::new();
+        timeout(Duration::from_secs(2), stdout.read_to_string(&mut output))
+            .await
+            .expect("descendant still holds the output pipe")
+            .unwrap();
+        assert_eq!(output, "stopping");
     }
 }

@@ -670,9 +670,33 @@ pub fn request_forwarding_enabled() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    pub(crate) fn test_config(address: impl Into<String>, data_dir: &Path) -> Config {
+        Config {
+            address: address.into(),
+            token: SecretString::new("agent-test").unwrap(),
+            token_file: None,
+            display_name: "test".to_owned(),
+            hostname: "test-host".to_owned(),
+            instance_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+            session_id: "22222222-2222-4222-8222-222222222222".to_owned(),
+            data_dir: data_dir.to_owned(),
+            cache_dir: data_dir.join("cache"),
+            single: false,
+            sandbox: false,
+            check_interval: Duration::from_millis(250),
+            log_level: "info".to_owned(),
+            log_json: false,
+            accept: "plan,apply".to_owned(),
+            max_parallelism: 64,
+            terraform_path: None,
+            tofu_path: None,
+            landlock_runner: None,
+        }
+    }
 
     // Env-var-mutating tests run against the shared process environment, so they
     // must not execute concurrently with each other.
@@ -715,24 +739,6 @@ mod tests {
             std::env::remove_var("TERRENCE_AGENT_CACHE_DIR");
             std::env::remove_var("TERRENCE_AGENT_DATA_DIR");
             std::env::remove_var("TERRENCE_AGENT_TOKEN");
-        }
-    }
-
-    #[test]
-    fn token_file_is_accepted_when_environment_token_is_absent() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let temp = tempfile::tempdir().unwrap();
-        let token_path = temp.path().join("agent-token");
-        std::fs::write(&token_path, "file-token\n").unwrap();
-        unsafe {
-            std::env::remove_var("TERRENCE_AGENT_TOKEN");
-            std::env::remove_var("TFC_AGENT_TOKEN");
-            std::env::set_var("TERRENCE_AGENT_TOKEN_FILE", &token_path);
-        }
-        let config = Config::from_env().unwrap();
-        assert_eq!(config.token.expose_secret(), "file-token");
-        unsafe {
-            std::env::remove_var("TERRENCE_AGENT_TOKEN_FILE");
         }
     }
 
@@ -821,16 +827,6 @@ mod tests {
     }
 
     #[test]
-    fn maps_supported_architectures() {
-        let arch = architecture();
-        match std::env::consts::ARCH {
-            "x86_64" => assert_eq!(arch, "amd64"),
-            "aarch64" => assert_eq!(arch, "arm64"),
-            other => assert_eq!(arch, other),
-        }
-    }
-
-    #[test]
     fn secret_debug_and_display_are_redacted() {
         let secret = SecretString::new("super-secret").unwrap();
         assert_eq!(format!("{secret}"), "[REDACTED]");
@@ -848,10 +844,7 @@ mod tests {
             std::env::set_var("TERRENCE_AGENT_TOKEN_FILE", file.path());
         }
         let config = Config::from_env().unwrap();
-        assert_eq!(
-            config.current_token().unwrap().expose_secret(),
-            "first-token"
-        );
+        assert_eq!(config.token.expose_secret(), "first-token");
 
         std::fs::write(file.path(), "rotated-token\n").unwrap();
         assert_eq!(

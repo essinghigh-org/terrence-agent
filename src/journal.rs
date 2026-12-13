@@ -543,28 +543,9 @@ mod tests {
             }
             // A nonregistered client cannot acknowledge completion. Recovery
             // must return without any network submission or directory cleanup.
-            let client = crate::client::Client::new(crate::config::Config {
-                address: "https://example.test".to_owned(),
-                token: crate::config::SecretString::new("test-token").unwrap(),
-                token_file: None,
-                display_name: "test".to_owned(),
-                hostname: "test".to_owned(),
-                instance_id: "11111111-1111-4111-8111-111111111111".to_owned(),
-                session_id: "22222222-2222-4222-8222-222222222222".to_owned(),
-                data_dir: directory.path().to_owned(),
-                cache_dir: directory.path().join("cache"),
-                single: false,
-                sandbox: false,
-                check_interval: Duration::from_secs(1),
-                log_level: "info".to_owned(),
-                log_json: false,
-                accept: "plan,apply".to_owned(),
-                max_parallelism: 64,
-                terraform_path: None,
-                tofu_path: None,
-                landlock_runner: None,
-            })
-            .unwrap();
+            let config =
+                crate::config::tests::test_config("https://example.test", directory.path());
+            let client = crate::client::Client::new(config).unwrap();
             let runner = crate::runner::Runner::new(client.clone());
             crate::finish_journal_entry(
                 &client,

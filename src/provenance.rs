@@ -378,28 +378,18 @@ mod tests {
             started_at: 1,
             completed_at: 2,
         };
-        let run = directory.path().join("runs").join("run");
+        let run = directory.path().join("runs").join("run.with.dots");
         fs::create_dir_all(&run).unwrap();
         let manifest_digest = persist(&manifest, &run).unwrap();
         assert_eq!(manifest_digest, digest(&manifest).unwrap());
-        assert!(run.join(MANIFEST_FILE).is_file());
-        assert!(sidecar_path(&run).unwrap().is_file());
+        let snapshot = fs::read(run.join(MANIFEST_FILE)).unwrap();
         let (loaded, loaded_digest) = read(&run).unwrap();
         assert_eq!(manifest, loaded);
         assert_eq!(manifest_digest, loaded_digest);
-    }
-
-    #[test]
-    fn sidecar_keeps_dotted_run_ids_distinct() {
-        let directory = tempdir().unwrap();
-        let run = directory.path().join("runs").join("run.with.dots");
-        fs::create_dir_all(&run).unwrap();
-        let path = sidecar_path(&run).unwrap();
-        assert_eq!(
-            path,
-            directory
-                .path()
-                .join("runs/run.with.dots.execution-manifest.json")
-        );
+        fs::remove_dir_all(&run).unwrap();
+        let sidecar = directory
+            .path()
+            .join("runs/run.with.dots.execution-manifest.json");
+        assert_eq!(fs::read(sidecar).unwrap(), snapshot);
     }
 }

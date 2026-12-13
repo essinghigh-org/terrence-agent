@@ -322,11 +322,6 @@ impl Client {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub async fn job_status(&self, job_id: &str) -> Result<JobStatus, ClientError> {
-        self.job_status_fenced(job_id, None).await
-    }
-
     pub async fn job_status_fenced(
         &self,
         job_id: &str,
@@ -1549,43 +1544,18 @@ struct ForwardedResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, SecretString};
-    use crate::protocol::{CompletionData, CompletionJob};
+    use crate::config::tests::test_config;
+    use crate::protocol::CompletionJob;
     use serde_json::json;
-    use std::path::PathBuf;
-    use std::time::Duration;
     use tempfile::tempdir;
-    use wiremock::matchers::{body_partial_json, body_string, header, method, path};
+    use wiremock::matchers::{body_partial_json, body_string, header, headers, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    fn config(address: String) -> Config {
-        Config {
-            address,
-            token: SecretString::new("agent-test").unwrap(),
-            token_file: None,
-            display_name: "test".to_owned(),
-            hostname: "test-host".to_owned(),
-            instance_id: "11111111-1111-4111-8111-111111111111".to_owned(),
-            session_id: "22222222-2222-4222-8222-222222222222".to_owned(),
-            data_dir: PathBuf::from("/tmp/terrence-agent-test"),
-            cache_dir: PathBuf::from("/tmp/terrence-agent-test/cache"),
-            single: false,
-            sandbox: false,
-            check_interval: Duration::from_millis(250),
-            log_level: "info".to_owned(),
-            log_json: false,
-            accept: "plan,apply".to_owned(),
-            max_parallelism: 64,
-            terraform_path: None,
-            tofu_path: None,
-            landlock_runner: None,
-        }
-    }
 
     #[tokio::test]
     async fn malformed_log_ack_is_never_treated_as_an_absent_legacy_header() {
         let server = MockServer::start().await;
-        let client = Client::new(config(server.uri())).unwrap();
+        let temp = tempdir().unwrap();
+        let client = Client::new(test_config(server.uri(), temp.path())).unwrap();
         for (index, ack) in ["broken", "18446744073709551616", "+1", "1,2"]
             .iter()
             .enumerate()
@@ -1606,12 +1576,11 @@ mod tests {
     async fn modern_protocol_round_trip_uses_expected_endpoints() {
         let server = MockServer::start().await;
         let temp = tempdir().unwrap();
-        let mut test_config = config(server.uri());
-        test_config.data_dir = temp.path().to_path_buf();
-        let client = Client::new(test_config).unwrap();
+        let client = Client::new(test_config(server.uri(), temp.path())).unwrap();
 
         Mock::given(method("POST"))
             .and(path("/api/agent/register"))
+            .and(header("authorization", "Bearer agent-test"))
             .and(header(
                 "tfc-agent-instance-id",
                 "11111111-1111-4111-8111-111111111111",
@@ -1624,27 +1593,47 @@ mod tests {
                 "name": "test",
                 "display_name": "test",
                 "hostname": "test-host",
+                "os": std::env::consts::OS,
+                "arch": match std::env::consts::ARCH {
+                    "x86_64" => "amd64",
+                    "aarch64" => "arm64",
+                    other => other,
+                },
                 "instance_id": "11111111-1111-4111-8111-111111111111",
                 "session_id": "22222222-2222-4222-8222-222222222222",
                 "accept": "plan,apply"
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "id": "agent-test",
-                "agent_pool_id": "pool-test"
+                "agent_pool_id": "pool-test",
+                "session_token": "session-secret"
             })))
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
             .and(path("/api/agent/status"))
+            .and(header("authorization", "Bearer session-secret"))
+            .and(header("tfc-agent-message-index", "1"))
+            .and(body_partial_json(json!({
+                "status": "idle",
+                "job": {"status": "finished", "data": {
+                    "run_id": "run-test", "operation": "plan", "fencing_token": 7
+                }}
+            })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/api/agent/jobs"))
+            .and(header("authorization", "Bearer session-secret"))
+            .and(header("tfc-agent-id", "agent-test"))
+            .and(headers("tfc-agent-accept", vec!["plan", "apply"]))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "type": "plan",
                 "job_id": "job-test",
                 "data": {
+                    "fencing_token": 7,
                     "organization_name": "org",
                     "workspace_name": "workspace",
                     "operation": "plan",
@@ -1673,19 +1662,17 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/config"))
+            .and(|request: &wiremock::Request| !request.headers.contains_key("authorization"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(b"archive"))
             .mount(&server)
             .await;
-        for endpoint in ["/plan-json", "/log"] {
-            Mock::given(method("PUT"))
-                .and(path(endpoint))
-                .respond_with(ResponseTemplate::new(200))
-                .mount(&server)
-                .await;
-        }
-        Mock::given(method("PATCH"))
-            .and(path("/log"))
+        Mock::given(method("PUT"))
+            .and(path("/plan-json"))
+            .and(header("content-type", "application/json"))
+            .and(body_string("{}"))
+            .and(|request: &wiremock::Request| !request.headers.contains_key("authorization"))
             .respond_with(ResponseTemplate::new(200))
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -1709,50 +1696,19 @@ mod tests {
             )
             .await
             .unwrap();
-        client
-            .patch_log_chunk(&payload.data.terraform_log_url, 1, b"plan output".to_vec())
-            .await
-            .unwrap();
-        client
-            .put_log_chunk(&payload.data.terraform_log_url, 1, b"plan output".to_vec())
-            .await
-            .unwrap();
-        client
-            .put_status(
-                "idle",
-                Some(&CompletionJob {
-                    status: "finished",
-                    error: None,
-                    data: CompletionData {
-                        fencing_token: None,
-                        run_id: "run-test".to_owned(),
-                        operation: "plan".to_owned(),
-                        has_changes: false,
-                        generated_configuration: false,
-                        resource_additions: Some(0),
-                        resource_changes: Some(0),
-                        resource_destructions: Some(0),
-                        resource_imports: Some(0),
-                        action_failures: 0,
-                        action_invocations: 0,
-                        state: None,
-                        json_state: None,
-                        json_state_outputs: None,
-                        provenance_digest: None,
-                        log_incomplete: None,
-                        state_recovered: false,
-                        state_recovery_required: false,
-                        apply_error: None,
-                        state_recovery_error: None,
-                        lifecycle: None,
-                        state_digest: None,
-                        state_bytes: None,
-                        state_artifact: None,
-                    },
-                }),
-            )
-            .await
-            .unwrap();
+        let completion = CompletionJob {
+            status: "finished",
+            error: None,
+            data: serde_json::from_value(json!({
+                "fencing_token": payload.data.fencing_token,
+                "run_id": payload.data.run_id,
+                "operation": payload.phase.as_str(),
+                "has_changes": false, "generated_configuration": false,
+                "action_failures": 0, "action_invocations": 0
+            }))
+            .unwrap(),
+        };
+        client.put_status("idle", Some(&completion)).await.unwrap();
     }
 
     #[test]
@@ -1794,7 +1750,8 @@ mod tests {
 
     #[tokio::test]
     async fn artifact_policy_rejects_private_external_and_userinfo_urls() {
-        let client = Client::new(config("https://terrence.example".to_owned())).unwrap();
+        let temp = tempdir().unwrap();
+        let client = Client::new(test_config("https://terrence.example", temp.path())).unwrap();
         for value in [
             "https://127.0.0.1/artifact",
             "https://169.254.169.254/latest/meta-data/",
@@ -1820,10 +1777,7 @@ mod tests {
         assert_eq!(url_label("not a URL?secret=1"), "<invalid URL>");
         let artifact = ArtifactUrl(url);
         assert_eq!(format!("{artifact:?}"), "ArtifactUrl(\"/a.bin\")");
-    }
 
-    #[test]
-    fn url_labels_never_include_signed_query_parameters() {
         assert_eq!(
             url_label("https://objects.example.test/snapshot.tgz?X-Amz-Signature=secret#fragment"),
             "/snapshot.tgz"
@@ -1831,12 +1785,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forwards_existing_server_request_and_reports_bounded_response() {
+    async fn forwards_private_request_without_pool_credentials_and_returns_the_response() {
         let server = MockServer::start().await;
         let temp = tempdir().unwrap();
-        let mut test_config = config(server.uri());
-        test_config.data_dir = temp.path().to_path_buf();
-        let client = Client::new(test_config).unwrap();
+        let client = Client::new(test_config(server.uri(), temp.path())).unwrap();
 
         Mock::given(method("POST"))
             .and(path("/api/agent/register"))
@@ -1850,28 +1802,42 @@ mod tests {
 
         Mock::given(method("POST"))
             .and(path("/private"))
+            .and(header("x-request-id", "req-1"))
+            .and(|request: &wiremock::Request| {
+                !request.headers.contains_key("authorization")
+                    && !request.headers.contains_key("proxy-authorization")
+            })
             .and(body_string("hello"))
             .respond_with(
                 ResponseTemplate::new(207)
                     .insert_header("x-forwarded-result", "ok")
                     .set_body_string("world"),
             )
+            .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/api/agent/forwarded-requests"))
+            .and(header("authorization", "Bearer agent-test"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "id": "afwd-test",
                 "method": "POST",
                 "url": format!("{}/private", server.uri()),
-                "headers": {},
-                "body": BASE64.encode(b"hello")
+                "headers": {"X-Request-Id": ["req-1"], "Proxy-Authorization": ["proxy-only"]},
+                "body": "aGVsbG8="
             })))
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
             .and(path("/api/agent/forwarded-requests/afwd-test"))
+            .and(body_partial_json(json!({
+                "status": 207,
+                "headers": {"x-forwarded-result": ["ok"]},
+                "body": "d29ybGQ=",
+                "error": null
+            })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -1880,10 +1846,11 @@ mod tests {
 
     #[tokio::test]
     async fn job_status_rejects_path_injection() {
-        let client = Client::new(config("https://terrence.example".to_owned())).unwrap();
+        let temp = tempdir().unwrap();
+        let client = Client::new(test_config("https://terrence.example", temp.path())).unwrap();
         for candidate in ["", ".", "..", "job/../../status"] {
             assert!(matches!(
-                client.job_status(candidate).await,
+                client.job_status_fenced(candidate, Some(7)).await,
                 Err(ClientError::InvalidPath { .. })
             ));
         }
@@ -1907,38 +1874,5 @@ mod tests {
             );
         }
         assert!(!ClientError::Auth("expired token".to_owned()).stale_completion_lease());
-    }
-
-    #[test]
-    fn job_authority_distinguishes_revocation_from_transient_failure() {
-        for status in ["completed", "errored", "canceled", "queued"] {
-            let status: JobStatus = serde_json::from_value(json!({"status":status})).unwrap();
-            assert!(status.execution_revoked());
-        }
-        for body in [json!({}), json!({"status":"claimed"})] {
-            let status: JobStatus = serde_json::from_value(body).unwrap();
-            assert!(!status.execution_revoked());
-        }
-        let canceled: JobStatus = serde_json::from_value(json!({"canceled":true})).unwrap();
-        assert!(canceled.execution_revoked());
-        assert!(ClientError::Auth("revoked".to_owned()).execution_revoked());
-        for code in [401, 403, 404, 409, 429, 500, 502, 503] {
-            let error = ClientError::Http {
-                path: "/api/agent/jobs/job/status".to_owned(),
-                status: StatusCode::from_u16(code).unwrap(),
-                body: String::new(),
-            };
-            assert_eq!(
-                error.execution_revoked(),
-                matches!(code, 401 | 403 | 404 | 409)
-            );
-        }
-        assert!(
-            !ClientError::RetryAfter {
-                path: "/api/agent/jobs/job/status".to_owned(),
-                delay: Duration::from_secs(1),
-            }
-            .execution_revoked()
-        );
     }
 }

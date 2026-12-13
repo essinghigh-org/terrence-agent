@@ -701,9 +701,8 @@ fn permissions(_mode: u32) -> std::fs::Permissions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, SecretString};
+    use crate::config::tests::test_config;
     use std::io::Write;
-    use std::time::Duration;
     use tempfile::tempdir;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -730,7 +729,11 @@ mod tests {
         let manifest = b"deadbeef  tofu_1.2.3_linux_amd64.zip\n";
         assert!(checksum_from_manifest(manifest, "tofu_1.2.3_linux_amd64.zip").is_err());
         let digest = "0123456789012345678901234567890123456789012345678901234567890123";
-        let manifest = format!("{digest}  tofu_1.2.3_linux_amd64.zip\n");
+        let manifest = format!(
+            "{}  tofu_1.2.3_linux_arm64.zip\n{digest}  tofu_1.2.3_linux_amd64.zip\n",
+            "a".repeat(64)
+        );
+        assert!(checksum_from_manifest(manifest.as_bytes(), "tofu_1.2.4_linux_amd64.zip").is_err());
         assert_eq!(
             checksum_from_manifest(manifest.as_bytes(), "tofu_1.2.3_linux_amd64.zip").unwrap(),
             digest
@@ -806,31 +809,11 @@ mod tests {
                     .set_body_bytes(archive.clone())
                     .insert_header("content-type", "application/zip"),
             )
+            .expect(1)
             .mount(&server)
             .await;
-        let client = Client::new(Config {
-            address: server.uri(),
-            token: SecretString::new("test").unwrap(),
-            token_file: None,
-            display_name: "test".to_owned(),
-            hostname: "test".to_owned(),
-            instance_id: "instance".to_owned(),
-            session_id: "session".to_owned(),
-            data_dir: temp.path().join("data"),
-            cache_dir: temp.path().join("cache"),
-            single: false,
-            sandbox: false,
-            check_interval: Duration::from_millis(250),
-            log_level: "info".to_owned(),
-            log_json: false,
-            accept: "plan,apply".to_owned(),
-            max_parallelism: 64,
-            terraform_path: None,
-            tofu_path: None,
-            landlock_runner: None,
-        })
-        .unwrap();
-        let resolver = ToolchainResolver::new(temp.path().join("cache"));
+        let client = Client::new(test_config(server.uri(), temp.path())).unwrap();
+        let resolver = ToolchainResolver::new(client.config().cache_dir.clone());
         let url = format!("{}/terraform.zip", server.uri());
         let (first, second) = tokio::join!(
             resolver.resolve(&client, Product::Terraform, "1.2.3", None, &url, &checksum),
