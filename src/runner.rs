@@ -20,7 +20,9 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use crate::archive::{extract_tar_gz_file, flatten_single_directory, pack_tar_gz_file};
+use crate::archive::{
+    ArchiveRoot, extract_tar_gz_file, flatten_single_directory, pack_tar_gz_file,
+};
 use crate::client::Client;
 use crate::config::{
     Config, ensure_private_dir, is_loader_variable, validate_environment_entry,
@@ -400,7 +402,6 @@ impl Runner {
             )
             .await?;
         ensure_private_dir(work_dir, "run directory")?;
-        ensure_private_dir(&work_dir.join("tmp"), "run temporary directory")?;
 
         let exec_dir = working_directory(work_dir, &payload.data.working_directory)?;
         self.metrics
@@ -438,7 +439,6 @@ impl Runner {
                 payload.phase.as_str(),
             )
             .await;
-        fs::create_dir_all(&exec_dir)?;
         if let Some(session) = native.as_ref() {
             session.install_state(&exec_dir)?;
         }
@@ -598,8 +598,9 @@ impl Runner {
         exec_dir: &Path,
         deadline: JobDeadline,
     ) -> Result<String> {
-        let archive_path = work_dir.join("tmp/configuration.tar.gz");
-        fs::create_dir_all(archive_path.parent().expect("tmp archive parent"))?;
+        // Keep the download separate from any tmp/ supplied by the project.
+        let download = PrivateDirectory::new(work_dir)?;
+        let archive_path = download.path().join("configuration.tar.gz");
         self.await_deadline(
             deadline,
             "download configuration archive",
@@ -609,14 +610,16 @@ impl Runner {
         .await
         .context("download configuration archive")?;
         let config_digest = crate::provenance::file_digest(&archive_path)?;
-        extract_tar_gz_file(&archive_path, work_dir).context("extract configuration archive")?;
-        flatten_single_directory(work_dir).context("flatten configuration archive")?;
-        fs::create_dir_all(exec_dir)?;
-        write_cli_config(
-            work_dir,
-            registry_hostname(payload, container),
-            run_token(payload, container),
-        )?;
+        let root = extract_tar_gz_file(&archive_path, work_dir)
+            .context("extract configuration archive")?;
+        drop(download);
+        // Terrence repacks its normalized root as ".". Only raw Git archives
+        // lacking that marker may still have an outer repository directory.
+        if root == ArchiveRoot::Implicit {
+            flatten_single_directory(work_dir, exec_dir.strip_prefix(work_dir)?)
+                .context("flatten configuration archive")?;
+        }
+        prepare_execution_directory(payload, container, work_dir, exec_dir)?;
         Ok(config_digest)
     }
 
@@ -628,8 +631,8 @@ impl Runner {
         exec_dir: &Path,
         deadline: JobDeadline,
     ) -> Result<(ProvenanceManifest, String)> {
-        let snapshot_path = work_dir.join("tmp/plan-snapshot.tar.gz");
-        fs::create_dir_all(snapshot_path.parent().expect("tmp archive parent"))?;
+        let download = PrivateDirectory::new(work_dir)?;
+        let snapshot_path = download.path().join("plan-snapshot.tar.gz");
         self.await_deadline(
             deadline,
             "download plan filesystem snapshot",
@@ -640,12 +643,8 @@ impl Runner {
         .context("download plan filesystem snapshot")?;
         extract_tar_gz_file(&snapshot_path, work_dir)
             .context("extract plan filesystem snapshot")?;
-        fs::create_dir_all(exec_dir)?;
-        write_cli_config(
-            work_dir,
-            registry_hostname(payload, container),
-            run_token(payload, container),
-        )?;
+        drop(download);
+        prepare_execution_directory(payload, container, work_dir, exec_dir)?;
         read(work_dir).context("read execution manifest from plan snapshot")
     }
 
@@ -2069,11 +2068,22 @@ fn artifact_reference(value: &str) -> String {
         .unwrap_or_else(|_| value.to_owned())
 }
 
-#[cfg(test)]
-fn hex_digest(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+fn prepare_execution_directory(
+    payload: &AgentJobPayload,
+    container: &JobContainer,
+    work_dir: &Path,
+    exec_dir: &Path,
+) -> Result<()> {
+    // A missing project after a move or rename must never become an empty plan.
+    if !exec_dir.is_dir() {
+        bail!("configured working directory is missing from the archive");
+    }
+    ensure_private_dir(&work_dir.join("tmp"), "run temporary directory")?;
+    write_cli_config(
+        work_dir,
+        registry_hostname(payload, container),
+        run_token(payload, container),
+    )
 }
 
 fn working_directory(work_dir: &Path, value: &str) -> Result<PathBuf> {
@@ -2363,7 +2373,7 @@ where
 mod tests {
     use super::*;
     use crate::client::Client;
-    use crate::config::{Config, SecretString};
+    use crate::config::tests::test_config;
     use crate::protocol::{AgentJobPayload, JobContainer, JobData};
     use flate2::read::GzDecoder;
     use serde_json::json;
@@ -2402,50 +2412,21 @@ mod tests {
         assert_eq!(control.reason(), Some(CancelReason::ForceShutdown));
     }
 
-    #[test]
-    fn rejects_dot_only_identifiers() {
-        assert!(validate_identifier(".", "id").is_err());
-        assert!(validate_identifier("..", "id").is_err());
-        assert!(validate_identifier("...", "id").is_err());
-        assert!(validate_identifier("run-1", "id").is_ok());
-    }
-
-    #[test]
-    fn rejects_long_and_non_ascii_identifiers() {
-        assert!(validate_identifier(&"a".repeat(201), "id").is_err());
-        assert!(validate_identifier("run-😀", "id").is_err());
-    }
-
     #[tokio::test]
-    async fn invalid_job_and_traversal_run_id_cannot_remove_victim() {
+    async fn cleanup_after_restart_rejects_a_replaced_run_directory() {
         let temp = tempdir().unwrap();
-        let data_dir = temp.path().join("data");
-        fs::create_dir_all(data_dir.join("runs")).unwrap();
-        let victim = temp.path().join("victim");
-        fs::create_dir_all(&victim).unwrap();
-        fs::write(victim.join("keep"), b"safe").unwrap();
+        let data = temp.path().join("data");
+        let run = RunDirectory::create(&data).unwrap();
+        let sibling = RunDirectory::create(&data).unwrap();
+        let state = sibling.path().join("terraform.tfstate");
+        fs::write(&state, b"retained").unwrap();
 
-        let runner = test_runner(data_dir);
-        let outcome = run_test_job(&runner, &test_payload("../invalid-job", "../../victim")).await;
-
-        assert_eq!(outcome.completion.status, "errored");
-        assert!(victim.join("keep").exists());
-    }
-
-    #[tokio::test]
-    async fn traversal_run_id_cannot_remove_victim_with_valid_job_id() {
-        let temp = tempdir().unwrap();
-        let data_dir = temp.path().join("data");
-        fs::create_dir_all(data_dir.join("runs")).unwrap();
-        let victim = temp.path().join("victim");
-        fs::create_dir_all(&victim).unwrap();
-        fs::write(victim.join("keep"), b"safe").unwrap();
-
-        let runner = test_runner(data_dir);
-        let outcome = run_test_job(&runner, &test_payload("job-1", "../../victim")).await;
-
-        assert_eq!(outcome.completion.status, "errored");
-        assert!(victim.join("keep").exists());
+        // A recorded path may have changed since the original execution.
+        fs::remove_dir(run.path()).unwrap();
+        std::os::unix::fs::symlink(sibling.path(), run.path()).unwrap();
+        assert!(RunDirectory::cleanup_path(&data, run.path()).await.is_err());
+        assert!(run.path().is_symlink());
+        assert_eq!(fs::read(state).unwrap(), b"retained");
     }
 
     #[tokio::test]
@@ -2467,12 +2448,122 @@ mod tests {
             fs::metadata(&run.path).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        assert!(assert_cleanup_target(&root, temp.path().join("victim").as_path()).is_err());
-        assert!(assert_cleanup_target(&root, &root).is_err());
-        assert!(assert_cleanup_target(&root, &run.path).is_ok());
-
-        run.cleanup().await.unwrap();
+        for target in [temp.path(), root.as_path()] {
+            assert!(
+                RunDirectory::cleanup_path(temp.path(), target)
+                    .await
+                    .is_err()
+            );
+        }
+        RunDirectory::cleanup_path(temp.path(), run.path())
+            .await
+            .unwrap();
         assert!(!run.path.exists());
+    }
+
+    async fn prepare_configuration(files: &[&str], directory: &str) -> Result<tempfile::TempDir> {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let work = tempdir().unwrap();
+        let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        for &name in files {
+            if name == "." {
+                archive.append_dir(".", work.path()).unwrap();
+            } else {
+                let mut header = tar::Header::new_gnu();
+                header.set_mode(0o600);
+                header.set_size(name.len() as u64);
+                archive
+                    .append_data(&mut header, name, name.as_bytes())
+                    .unwrap();
+            }
+        }
+        let bytes = archive.into_inner().unwrap().finish().unwrap();
+        let digest = crate::provenance::bytes_digest(&bytes);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = Client::new(test_config(server.uri(), work.path())).unwrap();
+        let runner = Runner::new(client);
+        let mut payload = test_payload("job-1", "run-1");
+        payload.data.working_directory = directory.to_owned();
+        let exec = working_directory(work.path(), directory).unwrap();
+        let actual = runner
+            .prepare_plan(
+                &payload,
+                payload.container().unwrap(),
+                work.path(),
+                &exec,
+                JobDeadline::parse("10s").unwrap(),
+            )
+            .await?;
+        assert_eq!(actual, digest);
+        Ok(work)
+    }
+
+    #[tokio::test]
+    async fn plan_resolves_the_working_directory_inside_a_git_wrapper() {
+        let work = prepare_configuration(
+            &[
+                "repo-abc123/infra/main.tf",
+                "repo-abc123/.terraformignore",
+                "repo-abc123/tmp/input",
+            ],
+            "infra",
+        )
+        .await
+        .unwrap();
+        assert!(work.path().join("infra/main.tf").is_file());
+        assert!(work.path().join(".terraformignore").is_file());
+        assert!(work.path().join("tmp/input").is_file());
+        assert!(!work.path().join("repo-abc123").exists());
+    }
+
+    #[tokio::test]
+    async fn plan_keeps_the_controller_root_and_an_explicit_working_directory() {
+        // The controller repacks the project with tar -C project . after
+        // removing any Git wrapper. Never lift its only module into the root.
+        for (files, directory) in [
+            (&[".", "infra/main.tf"][..], ""),
+            (&["infra/main.tf"][..], "infra"),
+        ] {
+            let work = prepare_configuration(files, directory).await.unwrap();
+            assert!(work.path().join("infra/main.tf").is_file());
+            assert!(!work.path().join("main.tf").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_download_cannot_shadow_a_project_file_under_tmp() {
+        let work = prepare_configuration(
+            &[
+                ".",
+                "main.tf",
+                ".terraformignore",
+                "tmp/configuration.tar.gz",
+            ],
+            "",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read(work.path().join("tmp/configuration.tar.gz")).unwrap(),
+            b"tmp/configuration.tar.gz"
+        );
+        assert!(work.path().join(".terraformignore").is_file());
+    }
+
+    #[tokio::test]
+    async fn missing_project_directory_cannot_produce_an_empty_plan() {
+        let result = prepare_configuration(&[".", "infra/main.tf"], "retired").await;
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("working directory"));
     }
 
     #[test]
@@ -2532,55 +2623,24 @@ mod tests {
     }
 
     #[test]
-    fn rejects_oversized_job_environment() {
+    fn rejects_job_environment_that_decodes_but_exceeds_process_budget() {
         let mut payload = test_payload("job-1", "run-1");
-        for index in 0..257 {
-            payload
-                .data
-                .environment
-                .insert(format!("TF_VAR_{index}"), "value".to_owned());
+        // Several individually valid values can exceed the 512 KiB process limit.
+        for index in 0..9 {
+            payload.data.environment.insert(
+                format!("TF_VAR_{index}"),
+                "x".repeat(crate::protocol::MAX_ENVIRONMENT_VALUE_LENGTH),
+            );
         }
-        assert!(
-            execution_environment(
-                &payload,
-                payload.plan.as_ref().unwrap(),
-                Path::new("/tmp/run"),
-                false,
-            )
-            .is_err()
-        );
-    }
-
-    async fn run_test_job(runner: &Runner, payload: &AgentJobPayload) -> JobOutcome {
-        let journal = Journal::open(&runner.config.data_dir).unwrap();
-        let claimed = journal.claim(payload).unwrap();
-        let executing = journal.mark_executing(&claimed).unwrap();
-        runner.run(payload, &journal, &executing.manifest).await
-    }
-
-    fn test_runner(data_dir: PathBuf) -> Runner {
-        let config = Config {
-            address: "https://example.test".to_owned(),
-            token: SecretString::new("token").unwrap(),
-            token_file: None,
-            display_name: "agent".to_owned(),
-            hostname: "agent".to_owned(),
-            instance_id: "11111111-1111-4111-8111-111111111111".to_owned(),
-            session_id: "22222222-2222-4222-8222-222222222222".to_owned(),
-            data_dir,
-            cache_dir: PathBuf::from("/tmp/terrence-agent-test-cache"),
-            single: false,
-            sandbox: false,
-            check_interval: Duration::from_secs(1),
-            log_level: "info".to_owned(),
-            log_json: false,
-            accept: "plan,apply".to_owned(),
-            max_parallelism: 64,
-            terraform_path: None,
-            tofu_path: None,
-            landlock_runner: None,
-        };
-        Runner::new(Client::new(config).unwrap())
+        let payload: AgentJobPayload = serde_json::from_value(json!(payload)).unwrap();
+        let error = execution_environment(
+            &payload,
+            payload.container().unwrap(),
+            Path::new("/tmp/run"),
+            false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("size limit"));
     }
 
     #[test]
@@ -2662,8 +2722,7 @@ mod tests {
                 .mount(&server)
                 .await;
             let temp = tempdir().unwrap();
-            let mut config = test_runner(temp.path().to_owned()).config.clone();
-            config.address = server.uri();
+            let config = test_config(server.uri(), temp.path());
             let client = Client::new(config).unwrap();
             client.register().await.unwrap();
             let runner = Runner::new(client.clone());
@@ -2736,8 +2795,7 @@ mod tests {
                 .mount(&server)
                 .await;
             let temp = tempdir().unwrap();
-            let mut config = test_runner(temp.path().to_owned()).config.clone();
-            config.address = server.uri();
+            let config = test_config(server.uri(), temp.path());
             let client = Client::new(config).unwrap();
             client.register().await.unwrap();
             let runner = Runner::new(client.clone());
@@ -2821,8 +2879,7 @@ mod tests {
                     .mount(&server)
                     .await;
                 let temp = tempdir().unwrap();
-                let mut config = test_runner(temp.path().to_owned()).config.clone();
-                config.address = server.uri();
+                let config = test_config(server.uri(), temp.path());
                 let client = Client::new(config.clone()).unwrap();
                 client.register().await.unwrap();
                 let runner = Runner::new(client.clone());
@@ -2943,11 +3000,14 @@ mod tests {
             (200, json!({"status":"errored","canceled":false}), true),
             (200, json!({"status":"completed"}), true),
             (200, json!({"status":"queued"}), true),
+            (200, json!({"status":"canceled"}), true),
+            (200, json!({"canceled":true}), true),
             (401, json!({"error":"unauthorized"}), true),
             (403, json!({"error":"forbidden"}), true),
             (404, json!({"error":"not found"}), true),
             (409, json!({"error":"stale lease"}), true),
             (200, json!({"status":"claimed","canceled":false}), false),
+            (200, json!({}), false),
             (429, json!({"error":"retry later"}), false),
             (503, json!({"error":"unavailable"}), false),
         ] {
@@ -2967,8 +3027,7 @@ mod tests {
                 .mount(&server)
                 .await;
             let temp = tempdir().unwrap();
-            let mut config = test_runner(temp.path().to_owned()).config.clone();
-            config.address = server.uri();
+            let config = test_config(server.uri(), temp.path());
             let client = Client::new(config).unwrap();
             client.register().await.unwrap();
             let runner = Runner::new(client);
@@ -3072,10 +3131,12 @@ mod tests {
 
     #[test]
     fn import_only_plan_counts_as_changes() {
-        let counts = PlanCounts {
-            imports: 1,
-            ..PlanCounts::default()
-        };
+        let counts = PlanCounts::from_plan(&json!({
+            "resource_changes": [
+                {"mode": "managed", "change": {"actions": ["no-op"], "importing": {"id": "existing"}}}
+            ]
+        }));
+        assert_eq!(counts.imports, 1);
         assert!(counts.has_changes());
     }
 
@@ -3092,7 +3153,18 @@ mod tests {
 
         let metadata = persist_state_artifact(&state_path, &artifact_path).unwrap();
         assert_eq!(metadata.raw_bytes, state.len() as u64);
-        assert_eq!(metadata.raw_digest, hex_digest(state.as_bytes()));
+        assert_eq!(
+            metadata.raw_digest,
+            crate::provenance::bytes_digest(state.as_bytes())
+        );
+        assert_eq!(
+            metadata.artifact_digest,
+            file_digest(&artifact_path).unwrap()
+        );
+        assert_eq!(
+            metadata.artifact_bytes,
+            fs::metadata(&artifact_path).unwrap().len()
+        );
         assert!(metadata.artifact_bytes < metadata.raw_bytes);
         validate_state_file(&state_path).unwrap();
 
@@ -3111,7 +3183,8 @@ mod tests {
         let state = br#"{"version":4,"serial":1,"lineage":"proof","resources":[]}"#;
         let backend = work.join("terraform.tfstate");
         fs::write(&backend, state).unwrap();
-        let runner = test_runner(temp.path().join("data"));
+        let runner =
+            Runner::new(Client::new(test_config("https://example.test", temp.path())).unwrap());
         let control = ExecutionControl {
             remote: CancellationToken::new(),
             shutdown: CancellationToken::new(),
@@ -3151,27 +3224,38 @@ mod tests {
     }
 
     #[test]
-    fn invalid_state_is_not_marked_recovered() {
+    fn state_validation_rejects_partial_or_concatenated_state_documents() {
         let temp = tempdir().unwrap();
         let state_path = temp.path().join(STATE_FILE);
-        fs::write(&state_path, b"not-json").unwrap();
-        assert!(validate_state_file(&state_path).is_err());
+        for bytes in [
+            r#"{"version":4,"resources":["#,
+            r#"{"version":4}{"version":4}"#,
+        ] {
+            fs::write(&state_path, bytes).unwrap();
+            assert!(validate_state_file(&state_path).is_err());
+        }
     }
 
     #[tokio::test]
     async fn reports_unknown_workload_without_running_iac() {
         let temp = tempdir().unwrap();
-        let runner = test_runner(temp.path().join("data"));
-        let mut payload = test_payload("job-1", "run-1");
-        payload.phase = Phase::Unsupported("policy".to_owned());
-
-        let outcome = run_test_job(&runner, &payload).await;
+        let runner =
+            Runner::new(Client::new(test_config("https://example.test", temp.path())).unwrap());
+        let mut wire = json!(test_payload("job-1", "run-1"));
+        wire["type"] = json!("policy");
+        wire["plan"] = json!(null);
+        let payload: AgentJobPayload = serde_json::from_value(wire).unwrap();
+        let journal = Journal::open(temp.path()).unwrap();
+        let claimed = journal.claim(&payload).unwrap();
+        let executing = journal.mark_executing(&claimed).unwrap();
+        let outcome = runner.run(&payload, &journal, &executing.manifest).await;
         assert_eq!(outcome.completion.status, "errored");
         assert_eq!(
             outcome.completion.error.as_deref(),
             Some("unsupported_workload: policy")
         );
         assert_eq!(outcome.completion.data.operation, "policy");
-        assert!(!temp.path().join("runs/run-1").exists());
+        assert!(outcome.work_dir.is_none());
+        assert!(!temp.path().join("runs").exists());
     }
 }

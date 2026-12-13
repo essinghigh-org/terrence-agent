@@ -191,7 +191,9 @@ identify the original lease. Startup removes spools older than seven days.
 The agent rejects archive traversal paths, absolute archive paths, hard links,
 symlinks, unsupported archive entries, unsafe working directories, and
 non-absolute sandboxed binary paths. Credentials are excluded from filesystem
-snapshots and removed when a job finishes.
+snapshots and removed when a job finishes. A configured working directory must
+exist in the configuration and the saved snapshot. After moving a project,
+update the workspace path before starting another run.
 
 ## Sandbox
 
