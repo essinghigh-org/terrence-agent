@@ -323,7 +323,7 @@ async fn poll_once(
     if let Err(error) = client.put_status("busy", None).await {
         warn!(error = %error, "failed to report busy status");
     }
-    let outcome = runner.run(&payload).await;
+    let outcome = runner.run(&payload, journal, &journal_entry.manifest).await;
     let completion_status = outcome.completion.status;
     let retain_work_dir = outcome.completion.data.state_recovery_required;
     let journal_entry = journal.record_completion(
@@ -452,13 +452,14 @@ async fn finish_journal_entry(
         JournalState::CleanupDone | JournalState::RecoveryRequired => return Ok(()),
         JournalState::Claimed | JournalState::Executing => {
             // A process restart can leave only the execution marker behind.
-            // Never replay the stale claim. A native apply retains its local
-            // directory and remains unacknowledged until state is recovered.
-            let native_apply = entry.manifest.native_policy && entry.manifest.phase == "apply";
+            // Never replay the stale claim. Any interrupted apply may have
+            // changed resources, including one recorded by an older agent
+            // before it started binding the directory for ordinary applies.
+            let applying = entry.manifest.phase == "apply";
             let completion = CompletionJob {
                 status: "errored",
-                error: Some(if native_apply {
-                    "Agent restarted during native apply; infrastructure may have changed. The local execution directory is retained for state recovery; no rollback occurred.".to_owned()
+                error: Some(if applying {
+                    "Agent restarted during apply. Infrastructure may have changed. Check local state before retrying. No rollback occurred.".to_owned()
                 } else {
                     "agent restarted before durable completion".to_owned()
                 }),
@@ -480,7 +481,7 @@ async fn finish_journal_entry(
                     provenance_digest: None,
                     log_incomplete: None,
                     state_recovered: false,
-                    state_recovery_required: native_apply,
+                    state_recovery_required: applying,
                     apply_error: None,
                     state_recovery_error: None,
                     lifecycle: Some("agent_restarted".to_owned()),
@@ -493,7 +494,7 @@ async fn finish_journal_entry(
                 &entry,
                 &completion,
                 entry.manifest.work_dir.clone(),
-                native_apply,
+                applying,
             )?;
             acknowledge_journal_completion(client, journal, &pending, metrics).await?
         }

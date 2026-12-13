@@ -81,6 +81,12 @@ Landlock ABI 1 and keeps common provider paths readable. Set
 The local `/doctor` endpoint is a non-failing health snapshot; use the
 `terrence-agent doctor` CLI command for the full diagnostic checks.
 
+## Interrupted jobs
+
+Each job records its private work directory in the journal before running any commands. If an apply stops before reporting completion, the agent preserves that directory and reports that state recovery is required when it has a valid lease. Stop any surviving process and reconcile local state with the workspace before starting another run. Older journal entries may lack a directory path.
+
+Some older controllers use one job ID for both plan and apply. The same agent can advance that job to apply once the plan is acknowledged and cleaned up. A different run, a stale lease or a repeated apply cannot restart the job.
+
 ## Native policy
 
 Native tfpolicy execution requires the matching Terrence server update and an operator-supplied licensed plugin. Follow the server's [native runtime setup](https://github.com/essinghigh-org/terrence/blob/491d069af40b4d8333abfd361e28d01f3cfd0e84/tools/tfpolicy-engine/HANDOFF.md), then set `TERRENCE_AGENT_NATIVE_POLICY_PROFILE` to that JSON profile shape on the agent host. Keep `TERRENCE_AGENT_SANDBOX=true`. Linux Landlock ABI 6, zero capabilities, disabled core dumps and an already delegated cgroup with finite PID/memory limits are required. The shipped service/container examples do not establish cgroup delegation automatically.

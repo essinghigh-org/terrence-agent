@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::manifest::ExecutionManifest;
-use crate::protocol::{AgentJobPayload, CompletionData, CompletionJob};
+use crate::protocol::{AgentJobPayload, CompletionData, CompletionJob, Phase};
 
 const JOURNAL_DIR: &str = "journal";
 const JOURNAL_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -90,6 +90,24 @@ impl JournalEntry {
         self.completion.as_ref()
     }
 
+    // Legacy controllers can use one job ID for both phases. Only a fully
+    // acknowledged, cleaned plan can advance. Replacing its record atomically
+    // makes this a one-way transition: neither phase can then run twice.
+    fn accepts_legacy_apply(&self, job: &AgentJobPayload) -> bool {
+        self.state == JournalState::CleanupDone
+            && !self.retain_work_dir
+            && self.manifest.phase == "plan"
+            && !self.manifest.native_policy
+            && job.phase == Phase::Apply
+            && job.data.operation == "apply"
+            && job.apply.is_some()
+            && job.data.plan_job_id.is_none()
+            && job.data.native_policy_url.is_none()
+            && job.data.native_result_url.is_none()
+            && job.data.fencing_token >= self.manifest.fencing_token
+            && job.matches_plan_source(&self.manifest.run_id, &self.manifest.job_id)
+    }
+
     /// Unfenced effects must never be relabeled with a newer claim's fence.
     /// A status endpoint may reject or ignore them, neither of which is an ACK.
     pub fn needs_unfenced_recovery(&self) -> bool {
@@ -138,6 +156,10 @@ impl Journal {
         let path = self.path_for_job(&manifest.job_id);
         if path.try_exists()? {
             let mut existing = self.read(&path)?;
+            if payload.is_some_and(|job| existing.accepts_legacy_apply(job)) {
+                existing.manifest = manifest;
+                return self.update(&existing, JournalState::Claimed, None);
+            }
             if let Some(payload) = payload
                 && !existing.manifest.fingerprint.starts_with("v2:")
             {
@@ -186,7 +208,7 @@ impl Journal {
         self.update(entry, JournalState::Executing, None)
     }
 
-    /// Bind the opaque directory durably before a native command can mutate
+    /// Bind the opaque directory durably before a command can mutate
     /// infrastructure. A crash must not lose the only path to its state.
     pub fn bind_work_dir(&self, manifest: &ExecutionManifest, directory: &Path) -> Result<()> {
         let mut entry = self.read(&self.path_for_job(&manifest.job_id))?;
@@ -198,7 +220,7 @@ impl Journal {
                 .as_deref()
                 .is_some_and(|path| path != directory)
         {
-            bail!("native execution directory does not match its durable claim");
+            bail!("execution directory does not match its durable claim");
         }
         entry.manifest.work_dir = Some(directory.to_owned());
         self.update(&entry, JournalState::Executing, None)?;

@@ -227,7 +227,12 @@ impl Runner {
         }
     }
 
-    pub async fn run(&self, payload: &AgentJobPayload) -> JobOutcome {
+    pub async fn run(
+        &self,
+        payload: &AgentJobPayload,
+        journal: &Journal,
+        claim: &ExecutionManifest,
+    ) -> JobOutcome {
         let control = ExecutionControl {
             remote: CancellationToken::new(),
             shutdown: self.shutdown.clone(),
@@ -241,18 +246,8 @@ impl Runner {
             match RunDirectory::create(&self.config.data_dir) {
                 Ok(run_directory) => {
                     let work_dir = run_directory.path().to_owned();
-                    let recorded = if payload.data.native_policy_url.is_some() {
-                        Journal::open(&self.config.data_dir).and_then(|journal| {
-                            journal.bind_work_dir(
-                                &ExecutionManifest::from_payload(payload)?,
-                                &work_dir,
-                            )
-                        })
-                    } else {
-                        Ok(())
-                    };
                     (
-                        match recorded {
+                        match journal.bind_work_dir(claim, &work_dir) {
                             Ok(()) => {
                                 // The lease also covers snapshot download, tool setup
                                 // and log replay after the command has exited.
@@ -2431,9 +2426,7 @@ mod tests {
         fs::write(victim.join("keep"), b"safe").unwrap();
 
         let runner = test_runner(data_dir);
-        let outcome = runner
-            .run(&test_payload("../invalid-job", "../../victim"))
-            .await;
+        let outcome = run_test_job(&runner, &test_payload("../invalid-job", "../../victim")).await;
 
         assert_eq!(outcome.completion.status, "errored");
         assert!(victim.join("keep").exists());
@@ -2449,7 +2442,7 @@ mod tests {
         fs::write(victim.join("keep"), b"safe").unwrap();
 
         let runner = test_runner(data_dir);
-        let outcome = runner.run(&test_payload("job-1", "../../victim")).await;
+        let outcome = run_test_job(&runner, &test_payload("job-1", "../../victim")).await;
 
         assert_eq!(outcome.completion.status, "errored");
         assert!(victim.join("keep").exists());
@@ -2558,6 +2551,13 @@ mod tests {
         );
     }
 
+    async fn run_test_job(runner: &Runner, payload: &AgentJobPayload) -> JobOutcome {
+        let journal = Journal::open(&runner.config.data_dir).unwrap();
+        let claimed = journal.claim(payload).unwrap();
+        let executing = journal.mark_executing(&claimed).unwrap();
+        runner.run(payload, &journal, &executing.manifest).await
+    }
+
     fn test_runner(data_dir: PathBuf) -> Runner {
         let config = Config {
             address: "https://example.test".to_owned(),
@@ -2581,6 +2581,135 @@ mod tests {
             landlock_runner: None,
         };
         Runner::new(Client::new(config).unwrap())
+    }
+
+    #[test]
+    fn same_job_apply_can_follow_only_a_cleaned_plan_and_cannot_reexecute() {
+        use crate::journal::JournalState;
+        let temp = tempdir().unwrap();
+        let journal = Journal::open(temp.path()).unwrap();
+        let mut plan = test_payload("job-1", "run-1");
+        plan.data.fencing_token = 3;
+        let mut apply = plan.clone();
+        apply.phase = Phase::Apply;
+        apply.data.operation = "apply".to_owned();
+        apply.apply = apply.plan.take();
+
+        let claimed = journal.claim(&plan).unwrap();
+        assert!(journal.claim(&apply).is_err());
+        let executing = journal.mark_executing(&claimed).unwrap();
+        assert!(journal.claim(&apply).is_err());
+        let acked = journal.mark_completion_acked(&executing).unwrap();
+        assert!(journal.claim(&apply).is_err());
+        journal.mark_cleanup_done(&acked).unwrap();
+
+        let reopened = Journal::open(temp.path()).unwrap();
+        let mut other = apply.clone();
+        other.data.run_id = "run-2".to_owned();
+        assert!(reopened.claim(&other).is_err());
+        let mut other = apply.clone();
+        other.data.plan_job_id = Some(serde_json::from_str("\"another-job\"").unwrap());
+        assert!(reopened.claim(&other).is_err());
+        let mut stale = apply.clone();
+        stale.data.fencing_token = 2;
+        assert!(reopened.claim(&stale).is_err());
+        let mut malformed = apply.clone();
+        malformed.apply = None;
+        assert!(reopened.claim(&malformed).is_err());
+
+        let claimed = reopened.claim(&apply).unwrap();
+        assert_eq!(claimed.state, JournalState::Claimed);
+        assert_eq!(claimed.manifest.phase, "apply");
+        assert!(reopened.claim(&plan).is_err());
+        let executing = reopened.mark_executing(&claimed).unwrap();
+        let reopened = Journal::open(temp.path()).unwrap();
+        assert_eq!(
+            reopened.claim(&apply).unwrap().state,
+            JournalState::Executing
+        );
+        let acked = reopened.mark_completion_acked(&executing).unwrap();
+        reopened.mark_cleanup_done(&acked).unwrap();
+        assert_eq!(
+            reopened.claim(&apply).unwrap().state,
+            JournalState::CleanupDone
+        );
+        assert!(reopened.claim(&plan).is_err());
+        apply.data.fencing_token += 1;
+        assert!(reopened.claim(&apply).is_err());
+    }
+
+    #[tokio::test]
+    async fn interrupted_apply_reports_recovery_and_keeps_local_state_after_ack() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for native in [false, true] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/api/agent/register"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id":"agent-1", "agent_pool_id":"pool-1"
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("PUT"))
+                .and(path("/api/agent/status"))
+                .and(body_partial_json(json!({"job":{"status":"errored","data":{
+                    "operation":"apply", "fencing_token":7, "state_recovery_required":true
+                }}})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let temp = tempdir().unwrap();
+            let mut config = test_runner(temp.path().to_owned()).config.clone();
+            config.address = server.uri();
+            let client = Client::new(config).unwrap();
+            client.register().await.unwrap();
+            let runner = Runner::new(client.clone());
+            let directory = RunDirectory::create(temp.path()).unwrap();
+            let journal = Journal::open(temp.path()).unwrap();
+            let mut payload = test_payload("job-1", "run-1");
+            payload.phase = Phase::Apply;
+            payload.data.operation = "apply".to_owned();
+            payload.data.fencing_token = 7;
+            payload.apply = payload.plan.take();
+            if native {
+                payload.data.native_policy_url = Some("/policy".to_owned());
+                payload.data.native_result_url = Some("/result".to_owned());
+            }
+            let claimed = journal.claim(&payload).unwrap();
+            let executing = journal.mark_executing(&claimed).unwrap();
+            journal
+                .bind_work_dir(&executing.manifest, directory.path())
+                .unwrap();
+            let state = directory.path().join("terraform.tfstate");
+            fs::write(&state, b"retained-state").unwrap();
+
+            let reopened = Journal::open(temp.path()).unwrap();
+            let interrupted = reopened.unfinished().unwrap().remove(0);
+            crate::finish_journal_entry(
+                &client,
+                &runner,
+                &reopened,
+                interrupted,
+                &Metrics::new(),
+                false,
+            )
+            .await
+            .unwrap();
+            let recovered = Journal::open(temp.path()).unwrap();
+            assert!(recovered.unfinished().unwrap().is_empty());
+            let duplicate = recovered.claim(&payload).unwrap();
+            assert_ne!(duplicate.state, crate::journal::JournalState::Claimed);
+            assert!(duplicate.retain_work_dir);
+            assert_eq!(
+                duplicate.manifest.work_dir.as_deref(),
+                Some(directory.path())
+            );
+            assert_eq!(fs::read(state).unwrap(), b"retained-state");
+            server.verify().await;
+        }
     }
 
     #[tokio::test]
@@ -3036,7 +3165,7 @@ mod tests {
         let mut payload = test_payload("job-1", "run-1");
         payload.phase = Phase::Unsupported("policy".to_owned());
 
-        let outcome = runner.run(&payload).await;
+        let outcome = run_test_job(&runner, &payload).await;
         assert_eq!(outcome.completion.status, "errored");
         assert_eq!(
             outcome.completion.error.as_deref(),
