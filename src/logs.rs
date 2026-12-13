@@ -11,14 +11,16 @@ use std::sync::{
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time;
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::client::Client;
 
 const LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(750);
+const LOG_QUEUE_CAPACITY: usize = 64;
 const LOG_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_SPOOL_BYTES: u64 = 64 * 1024 * 1024;
 // Four full 64 MiB spools of 64 KiB chunks fit in this index. Sparse
@@ -79,44 +81,127 @@ impl LogWriter {
 }
 
 pub struct LogStream {
-    writer: Option<LogWriter>,
-    task: JoinHandle<LogDelivery>,
+    writer: LogWriter,
+    closing: CancellationToken,
+    task: JoinHandle<Result<LogDelivery>>,
 }
 
 impl LogStream {
     pub fn new(client: Client, url: String, spool_dir: PathBuf) -> Self {
-        let (sender, receiver) = mpsc::channel(64);
+        Self::start(client, url, move || Spool::open(spool_dir))
+    }
+
+    fn start(
+        client: Client,
+        url: String,
+        open: impl FnOnce() -> io::Result<Spool> + Send + 'static,
+    ) -> Self {
+        let (sender, receiver) = mpsc::channel(LOG_QUEUE_CAPACITY);
         let incomplete = Arc::new(AtomicBool::new(false));
         let writer = LogWriter {
             sender,
-            incomplete: Arc::clone(&incomplete),
+            incomplete: incomplete.clone(),
         };
-        let task = tokio::spawn(upload_logs(client, url, spool_dir, receiver, incomplete));
+        let closing = CancellationToken::new();
+        let drain = closing.clone();
+        let (uploads, mut requests) = mpsc::channel::<Upload>(1);
+        let (done, result) = oneshot::channel();
+
+        // A filesystem sync cannot be aborted. Keep all spool I/O on one
+        // dedicated thread, without a client or a runtime shutdown dependency.
+        let runtime = tokio::runtime::Handle::current();
+        let worker = std::thread::Builder::new()
+            .name("log-spool".into())
+            .spawn(move || {
+                let spool = match open() {
+                    Ok(spool) => spool,
+                    Err(error) => {
+                        warn!(%error, "failed to open durable log spool");
+                        let _ = done.send(LogDelivery { incomplete: true });
+                        return;
+                    }
+                };
+                runtime.block_on(async {
+                    let mut stream = SpoolWriter::new(spool, receiver, uploads, drain, incomplete);
+                    if let Err(error) = stream.run().await {
+                        warn!(%error, "log delivery interrupted");
+                        stream.incomplete.store(true, Ordering::Release);
+                        stream.drain().await;
+                    }
+                    let _ = done.send(LogDelivery {
+                        incomplete: stream.incomplete.load(Ordering::Acquire),
+                    });
+                });
+            });
+        if let Err(error) = worker {
+            warn!(%error, "failed to start log spool thread");
+        }
+
+        // Only this task can issue requests. A late disk write cannot start
+        // an upload once finish has aborted the network task.
+        let task = tokio::spawn(async move {
+            while let Some(request) = requests.recv().await {
+                request.send(&client, &url).await;
+            }
+            result.await.context("log spool worker stopped")
+        });
         Self {
-            writer: Some(writer),
+            writer,
+            closing,
             task,
         }
     }
 
     pub fn writer(&self) -> LogWriter {
-        self.writer
-            .as_ref()
-            .expect("log stream writer exists")
-            .clone()
+        self.writer.clone()
     }
 
     pub async fn finish(mut self, max_wait: Duration) -> Result<LogDelivery> {
-        self.writer.take();
+        self.closing.cancel();
         match time::timeout(max_wait, &mut self.task).await {
-            Ok(result) => result.context("join log uploader"),
-            Err(_) => {
-                // Dropping a JoinHandle detaches the uploader. Stop it before
-                // the lease ends, leaving pending spool files intact.
-                self.task.abort();
-                let _ = self.task.await;
-                Err(anyhow!("timed out waiting for log uploads"))
-            }
+            Ok(result) => result.context("join log uploader")?,
+            Err(_) => Err(anyhow!("timed out waiting for log uploads")),
         }
+    }
+}
+
+impl Drop for LogStream {
+    fn drop(&mut self) {
+        self.task.abort();
+        self.closing.cancel();
+    }
+}
+
+struct Upload {
+    sequence: u64,
+    kind: ChunkKind,
+    bytes: Vec<u8>,
+    reply: oneshot::Sender<Result<Vec<u8>>>,
+}
+
+impl Upload {
+    async fn send(self, client: &Client, url: &str) {
+        let Self {
+            sequence,
+            kind,
+            bytes,
+            reply,
+        } = self;
+        let result = match kind {
+            ChunkKind::Chunk => {
+                retry_log(sequence, || {
+                    client.patch_log_chunk(url, sequence, bytes.clone())
+                })
+                .await
+            }
+            ChunkKind::Terminator => {
+                retry_log(sequence, || {
+                    client.put_log_chunk(url, sequence, bytes.clone())
+                })
+                .await
+            }
+        };
+        let _ = reply.send(result.map(|()| bytes));
     }
 }
 
@@ -403,241 +488,176 @@ fn take_chunk(buffer: &mut Vec<u8>, flush: Flush) -> Option<Vec<u8>> {
     }
 }
 
-async fn upload_logs(
-    client: Client,
-    url: String,
-    spool_dir: PathBuf,
-    mut receiver: mpsc::Receiver<Vec<u8>>,
+struct SpoolWriter {
+    spool: Spool,
+    input: mpsc::Receiver<Vec<u8>>,
+    uploads: mpsc::Sender<Upload>,
+    closing: CancellationToken,
     incomplete: Arc<AtomicBool>,
-) -> LogDelivery {
-    let mut spool = match Spool::open(spool_dir) {
-        Ok(spool) => Some(spool),
-        Err(error) => {
-            warn!(error = %error, "failed to open durable log spool");
-            incomplete.store(true, Ordering::Release);
-            None
-        }
-    };
-    let mut buffer = Vec::with_capacity(LOG_CHUNK_BYTES);
-    let mut last_acked: Option<(u64, Vec<u8>)> = None;
-    let mut ticker = time::interval(LOG_FLUSH_INTERVAL);
-    ticker.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    ticker: time::Interval,
+    buffer: Vec<u8>,
+    eof: bool,
+}
 
-    loop {
-        let flush = tokio::select! {
-            chunk = receiver.recv() => match chunk {
-                Some(chunk) => {
-                    buffer.extend_from_slice(&chunk);
+impl SpoolWriter {
+    fn new(
+        spool: Spool,
+        input: mpsc::Receiver<Vec<u8>>,
+        uploads: mpsc::Sender<Upload>,
+        closing: CancellationToken,
+        incomplete: Arc<AtomicBool>,
+    ) -> Self {
+        let mut ticker = time::interval(LOG_FLUSH_INTERVAL);
+        ticker.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        Self {
+            spool,
+            input,
+            uploads,
+            closing,
+            incomplete,
+            ticker,
+            buffer: Vec::with_capacity(LOG_CHUNK_BYTES),
+            eof: false,
+        }
+    }
+
+    fn persist(&mut self, flush: Flush) {
+        while let Some(bytes) = take_chunk(&mut self.buffer, flush) {
+            let sequence = self.spool.allocate_sequence();
+            if let Err(error) = self.spool.store(sequence, ChunkKind::Chunk, &bytes) {
+                self.incomplete.store(true, Ordering::Release);
+                warn!(sequence, %error, "failed to persist log chunk");
+            }
+        }
+    }
+
+    // Close the bounded handoff before draining. A full upload window must
+    // never prevent accepted reads or the final partial chunk reaching disk.
+    async fn drain(&mut self) {
+        self.input.close();
+        while let Some(bytes) = self.input.recv().await {
+            self.buffer.extend(bytes);
+            self.persist(Flush::Full);
+        }
+        self.persist(Flush::End);
+        self.eof = true;
+    }
+
+    async fn receive(&mut self, can_read: bool) -> Flush {
+        tokio::select! {
+            biased;
+            _ = self.closing.cancelled() => Flush::End,
+            _ = self.ticker.tick(), if can_read => Flush::Timer,
+            bytes = self.input.recv(), if can_read => match bytes {
+                Some(bytes) => {
+                    self.buffer.extend(bytes);
                     Flush::Full
                 }
                 None => Flush::End,
-            },
-            _ = ticker.tick() => Flush::Timer,
-        };
-        while let Some(chunk) = take_chunk(&mut buffer, flush) {
-            flush_chunk(
-                &client,
-                &url,
-                spool.as_mut(),
-                chunk,
-                &mut last_acked,
-                &incomplete,
-            )
-            .await;
+            }
         }
-        if flush == Flush::Full {
-            continue;
-        }
-        replay_pending(&client, &url, spool.as_mut(), &mut last_acked, &incomplete).await;
+    }
+
+    async fn flush(&mut self, flush: Flush) {
         if flush == Flush::End {
-            finish_log(&client, &url, spool.as_mut(), last_acked, &incomplete).await;
-            break;
+            self.drain().await;
+        } else {
+            self.persist(flush);
         }
     }
 
-    LogDelivery {
-        incomplete: incomplete.load(Ordering::Acquire),
-    }
-}
-
-async fn flush_chunk(
-    client: &Client,
-    url: &str,
-    spool: Option<&mut Spool>,
-    bytes: Vec<u8>,
-    last_acked: &mut Option<(u64, Vec<u8>)>,
-    incomplete: &AtomicBool,
-) {
-    let Some(spool) = spool else {
-        incomplete.store(true, Ordering::Release);
-        return;
-    };
-    let backlog = !spool.is_empty();
-    let sequence = spool.allocate_sequence();
-    if let Err(error) = spool.store(sequence, ChunkKind::Chunk, &bytes) {
-        incomplete.store(true, Ordering::Release);
-        warn!(sequence, error = %error, "failed to persist log chunk");
-        return;
-    }
-    if backlog {
-        // Preserve wire ordering: replay the oldest durable sequence before
-        // attempting this newly persisted chunk.
-        return;
-    }
-    if retry_log(sequence, || {
-        client.patch_log_chunk(url, sequence, bytes.clone())
-    })
-    .await
-    .is_ok()
-    {
-        *last_acked = Some((sequence, bytes));
-        if let Err(error) = spool.acknowledge_first() {
-            incomplete.store(true, Ordering::Release);
-            warn!(sequence, error = %error, "failed to remove acknowledged log chunk");
+    async fn upload(&mut self, sequence: u64, kind: ChunkKind, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        let (reply, mut response) = oneshot::channel();
+        self.uploads
+            .send(Upload {
+                sequence,
+                kind,
+                bytes,
+                reply,
+            })
+            .await
+            .map_err(|_| anyhow!("log uploader stopped"))?;
+        loop {
+            // Only one request can be in flight. Persist a bounded window
+            // behind it, then let the subprocess pipes apply backpressure.
+            let can_read = self.spool.pending.len() < LOG_QUEUE_CAPACITY;
+            tokio::select! {
+                biased;
+                result = &mut response => return result.context("log uploader stopped")?,
+                flush = self.receive(can_read), if !self.eof => self.flush(flush).await,
+            }
         }
-    } else {
-        // Leave the durable file for the next tick; a transient failure is
-        // not incomplete if a later retry gets an ACK.
     }
-}
 
-async fn replay_pending(
-    client: &Client,
-    url: &str,
-    spool: Option<&mut Spool>,
-    last_acked: &mut Option<(u64, Vec<u8>)>,
-    incomplete: &AtomicBool,
-) {
-    let Some(spool) = spool else {
-        incomplete.store(true, Ordering::Release);
-        return;
-    };
-    loop {
-        let chunk = match spool.next_for_replay() {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => break,
-            Err(error) => {
-                incomplete.store(true, Ordering::Release);
-                warn!(error = %error, "failed to enumerate durable log spool");
-                break;
+    fn acknowledge(&mut self, sequence: u64) {
+        if let Err(error) = self.spool.acknowledge_first() {
+            self.incomplete.store(true, Ordering::Release);
+            warn!(sequence, %error, "failed to remove acknowledged log chunk");
+        }
+    }
+
+    async fn replay_pending(&mut self, last_acked: &mut Option<(u64, Vec<u8>)>) -> Result<()> {
+        while let Some(chunk) = self.spool.next_for_replay()? {
+            let (sequence, kind) = (chunk.sequence, chunk.kind);
+            let bytes =
+                fs::read(&chunk.path).with_context(|| format!("read log chunk {sequence}"))?;
+            let bytes = self.upload(sequence, kind, bytes).await?;
+            self.acknowledge(sequence);
+            if kind == ChunkKind::Chunk {
+                *last_acked = Some((sequence, bytes));
             }
-        };
-        let sequence = chunk.sequence;
-        let bytes = match read_bytes(&chunk.path) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                incomplete.store(true, Ordering::Release);
-                warn!(sequence, error = %error, "failed to read durable log chunk");
-                break;
-            }
-        };
-        let result = match chunk.kind {
-            ChunkKind::Chunk => {
-                retry_log(sequence, || {
-                    client.patch_log_chunk(url, sequence, bytes.clone())
-                })
-                .await
-            }
-            ChunkKind::Terminator => {
-                retry_log(sequence, || {
-                    client.put_log_chunk(url, sequence, bytes.clone())
-                })
-                .await
-            }
-        };
-        match result {
-            Ok(()) => {
-                if chunk.kind == ChunkKind::Chunk {
-                    *last_acked = Some((sequence, bytes));
+        }
+        Ok(())
+    }
+
+    async fn run(&mut self) -> Result<()> {
+        let mut last_acked = None;
+        loop {
+            // Retry a failed read or upload on the next tick, or at EOF.
+            // Keep accepting output while there is room in the spool.
+            let retry = match self.replay_pending(&mut last_acked).await {
+                Ok(()) if self.eof => return self.finish_log(last_acked).await,
+                Ok(()) => false,
+                Err(error) if self.eof || self.uploads.is_closed() => return Err(error),
+                Err(error) => {
+                    warn!(%error, "log replay failed; will retry");
+                    true
                 }
-                if let Err(error) = spool.acknowledge_first() {
-                    incomplete.store(true, Ordering::Release);
-                    warn!(sequence, error = %error, "failed to remove acknowledged log chunk");
+            };
+            loop {
+                let flush = self.receive(true).await;
+                self.flush(flush).await;
+                if !retry || flush != Flush::Full {
+                    break;
                 }
             }
-            Err(error) => {
-                warn!(sequence, error = %error, "log chunk upload failed; will retry");
-                break;
-            }
         }
     }
-}
 
-async fn finish_log(
-    client: &Client,
-    url: &str,
-    spool: Option<&mut Spool>,
-    last_acked: Option<(u64, Vec<u8>)>,
-    incomplete: &AtomicBool,
-) {
-    let Some(spool) = spool else {
-        incomplete.store(true, Ordering::Release);
-        return;
-    };
-    if spool.more_pending
-        || spool
-            .pending
-            .iter()
-            .any(|chunk| chunk.kind == ChunkKind::Chunk)
-    {
-        incomplete.store(true, Ordering::Release);
-        return;
+    async fn finish_log(&mut self, last_acked: Option<(u64, Vec<u8>)>) -> Result<()> {
+        // next_for_replay left at most one final terminator.
+        let (sequence, bytes) = match self.spool.pending.first() {
+            Some(pending) => (pending.sequence, fs::read(&pending.path)?),
+            None => {
+                let (sequence, bytes) =
+                    last_acked.unwrap_or_else(|| (self.spool.allocate_sequence(), Vec::new()));
+                self.spool.store(sequence, ChunkKind::Terminator, &bytes)?;
+                (sequence, bytes)
+            }
+        };
+        self.upload(sequence, ChunkKind::Terminator, bytes).await?;
+        self.acknowledge(sequence);
+        if self.spool.cleanup_through.is_some() {
+            self.spool.rescan()?;
+        }
+        if self.spool.is_empty()
+            && let Err(error) = fs::remove_dir(&self.spool.path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error).context("remove completed log spool");
+        }
+        Ok(())
     }
-    let (sequence, bytes) = match spool.pending.first() {
-        Some(pending) => match read_bytes(&pending.path) {
-            Ok(bytes) => (pending.sequence, bytes),
-            Err(error) => {
-                incomplete.store(true, Ordering::Release);
-                warn!(sequence = pending.sequence, error = %error, "failed to read final log terminator");
-                return;
-            }
-        },
-        None => {
-            let (sequence, bytes) =
-                last_acked.unwrap_or_else(|| (spool.allocate_sequence(), Vec::new()));
-            if let Err(error) = spool.store(sequence, ChunkKind::Terminator, &bytes) {
-                incomplete.store(true, Ordering::Release);
-                warn!(sequence, error = %error, "failed to persist final log terminator");
-                return;
-            }
-            (sequence, bytes)
-        }
-    };
-    match retry_log(sequence, || {
-        client.put_log_chunk(url, sequence, bytes.clone())
-    })
-    .await
-    {
-        Ok(()) => {
-            if let Err(error) = spool.acknowledge_first() {
-                incomplete.store(true, Ordering::Release);
-                warn!(sequence, error = %error, "failed to remove acknowledged log terminator");
-            }
-            if spool.cleanup_through.is_some()
-                && let Err(error) = spool.rescan()
-            {
-                warn!(error = %error, "failed to retry acknowledged log cleanup");
-            }
-            if spool.is_empty()
-                && let Err(error) = fs::remove_dir(&spool.path)
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                incomplete.store(true, Ordering::Release);
-                warn!(error = %error, "failed to remove completed log spool");
-            }
-        }
-        Err(error) => {
-            incomplete.store(true, Ordering::Release);
-            warn!(sequence, error = %error, "final log terminator upload failed");
-        }
-    }
-}
-
-fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
-    let mut file = fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
 }
 
 async fn retry_log<F, Fut>(sequence: u64, mut request: F) -> Result<()>
@@ -770,7 +790,7 @@ mod tests {
             }
         }
         let last = spool.next_for_replay().unwrap().unwrap();
-        assert_eq!(read_bytes(&last.path).unwrap(), b"new");
+        assert_eq!(fs::read(&last.path).unwrap(), b"new");
         assert_eq!(spool.bytes, 3);
         spool.acknowledge_first().unwrap();
         let sequence = spool.allocate_sequence();
@@ -874,6 +894,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn blocked_spool_cannot_hold_completion_or_upload_when_it_resumes() {
+        use crate::config::tests::test_config;
+        use wiremock::MockServer;
+
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("run");
+        let server = MockServer::start().await;
+        let client = Client::new(test_config(server.uri(), temp.path())).unwrap();
+        let (entered, blocked) = oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let spool = path.clone();
+        let stream = LogStream::start(client, "/logs".to_owned(), move || {
+            let spool = Spool::open(spool)?;
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(spool)
+        });
+        let network = stream.task.abort_handle();
+        stream.writer().append(b"late disk".to_vec()).await.unwrap();
+        blocked.await.unwrap();
+        time::timeout(
+            Duration::from_secs(1),
+            stream.finish(Duration::from_millis(10)),
+        )
+        .await
+        .expect("finish waited for the blocked filesystem")
+        .unwrap_err();
+        release.send(()).unwrap();
+        // The outstanding write may finish, but only the local file can
+        // change. Even the first PATCH must not start after the timeout.
+        time::timeout(Duration::from_secs(2), async {
+            while !network.is_finished() || !path.join("00000000000000000001.chunk").exists() {
+                time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("spool did not finish the accepted write");
+        assert_eq!(
+            fs::read(path.join("00000000000000000001.chunk")).unwrap(),
+            b"late disk"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn full_upload_window_backpressures_then_drains_the_bounded_queue_on_close() {
+        use crate::config::tests::test_config;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("run");
+        let server = MockServer::start().await;
+        let client = Client::new(test_config(server.uri(), temp.path())).unwrap();
+        let stalled = Mock::given(method("PATCH"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let stream = LogStream::new(client, "/logs".to_owned(), path.clone());
+        let writer = stream.writer();
+        let total = LOG_QUEUE_CAPACITY * 2;
+        time::timeout(Duration::from_secs(5), async {
+            for i in 0..total {
+                writer.append(vec![i as u8; LOG_CHUNK_BYTES]).await.unwrap();
+            }
+            stalled.wait_until_satisfied().await;
+        })
+        .await
+        .expect("could not fill the upload window and queue");
+        assert!(
+            time::timeout(
+                Duration::from_millis(20),
+                writer.append(b"overflow".to_vec())
+            )
+            .await
+            .is_err()
+        );
+        // The network budget is already exhausted when the producer stops.
+        assert!(stream.finish(Duration::ZERO).await.is_err());
+        time::timeout(Duration::from_secs(5), async {
+            while !path.join(format!("{total:020}.chunk")).exists() {
+                time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("accepted output did not reach disk");
+        for i in 0..total {
+            let chunk = fs::read(path.join(format!("{:020}.chunk", i + 1))).unwrap();
+            assert_eq!(chunk.len(), LOG_CHUNK_BYTES);
+            assert!(chunk.iter().all(|&byte| byte == i as u8));
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn stalled_upload_stops_and_replays_unacknowledged_output_on_reopen() {
         use crate::config::tests::test_config;
         use wiremock::matchers::{body_bytes, header, method, path};
@@ -897,8 +1013,20 @@ mod tests {
         time::timeout(Duration::from_secs(5), stalled.wait_until_satisfied())
             .await
             .expect("log upload never reached the sink");
-        assert!(stream.finish(Duration::ZERO).await.is_err());
-        assert!(handle.is_finished());
+        let mut tail = b"output while the first PATCH is in flight".to_vec();
+        stream.writer().append(tail.clone()).await.unwrap();
+        assert!(stream.finish(Duration::from_millis(100)).await.is_err());
+        time::timeout(Duration::from_secs(1), async {
+            while !handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("HTTP task was not canceled");
+        assert_eq!(
+            fs::read(spool.join("00000000000000000002.chunk")).unwrap(),
+            tail
+        );
         drop(stalled);
 
         // The first replay gets a stale ACK. Retry the same durable bytes and
@@ -916,11 +1044,20 @@ mod tests {
                 .mount(&server)
                 .await;
         }
-        *output.last_mut().unwrap() = 0x03;
+        tail.push(0x02);
+        Mock::given(method("PATCH"))
+            .and(path("/logs"))
+            .and(header("tfc-agent-log-sequence", "2"))
+            .and(body_bytes(tail.clone()))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        *tail.last_mut().unwrap() = 0x03;
         Mock::given(method("PUT"))
             .and(path("/logs"))
-            .and(header("tfc-agent-log-sequence", "1"))
-            .and(body_bytes(output))
+            .and(header("tfc-agent-log-sequence", "2"))
+            .and(body_bytes(tail))
             .respond_with(ResponseTemplate::new(200))
             .expect(1)
             .mount(&server)

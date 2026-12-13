@@ -200,9 +200,18 @@ the agents so they all accept lease-bound artifact URLs. Separate plan
 and apply job IDs require both upgrades.
 
 Log chunks stay in a private spool scoped to the run, job, phase and lease.
+A separate disk writer saves output while one upload is in flight. Once
+the upload window and input queue fill, the agent slows the subprocess
+by pausing reads. At the five-minute drain deadline the agent stops HTTP
+uploads and reports incomplete logs. Queued output can finish writing to
+the 64 MiB spool without delaying job completion.
+
 The agent retries failed uploads in order. A server that returns
 `tfc-agent-log-ack` must echo the chunk sequence, including the final PUT.
 Older servers can still acknowledge uploads with a successful HTTP status.
+If deleting an acknowledged chunk fails, uploads continue. Its bytes count
+toward the spool limit until cleanup succeeds. The agent saves the last
+acknowledged position for restart when the directory remains writable.
 The agent leaves old run-only spools out of new uploads because they cannot
 identify the original lease. Startup removes spools older than seven days.
 
