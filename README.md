@@ -237,7 +237,7 @@ available while blocking unrelated kernel-control groups.
 
 ## Development
 
-Requirements: Rust stable, a C compiler for the Landlock helper, and Docker for
+Building requires Rust 1.88 or newer, a C compiler for the Landlock helper and Docker for
 image builds.
 
 ```sh

@@ -138,10 +138,10 @@ impl Journal {
         let path = self.path_for_job(&manifest.job_id);
         if path.try_exists()? {
             let mut existing = self.read(&path)?;
-            if let Some(payload) = payload {
-                if !existing.manifest.fingerprint.starts_with("v2:") {
-                    manifest.include_previous_fingerprints(payload)?;
-                }
+            if let Some(payload) = payload
+                && !existing.manifest.fingerprint.starts_with("v2:")
+            {
+                manifest.include_previous_fingerprints(payload)?;
             }
             let legacy = existing.manifest.fencing_token == 0
                 && !existing.manifest.native_policy

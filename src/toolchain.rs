@@ -420,7 +420,11 @@ fn extract_executable(archive: &[u8], product: Product, output_path: &Path) -> R
         if file.encrypted() {
             bail!("encrypted IaC release archive entries are not supported");
         }
-        if file.name() == member_name {
+        if file
+            .name()
+            .context("decode IaC release archive entry name")?
+            == member_name
+        {
             matches += 1;
             if matches > 1 {
                 bail!("IaC release archive contains duplicate {member_name} entries");

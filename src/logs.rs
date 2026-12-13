@@ -555,13 +555,12 @@ async fn finish_log(
                 incomplete.store(true, Ordering::Release);
                 warn!(sequence, error = %error, "failed to remove acknowledged log terminator");
             }
-            if spool.is_empty() {
-                if let Err(error) = fs::remove_dir(&spool.path) {
-                    if error.kind() != io::ErrorKind::NotFound {
-                        incomplete.store(true, Ordering::Release);
-                        warn!(error = %error, "failed to remove completed log spool");
-                    }
-                }
+            if spool.is_empty()
+                && let Err(error) = fs::remove_dir(&spool.path)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                incomplete.store(true, Ordering::Release);
+                warn!(error = %error, "failed to remove completed log spool");
             }
         }
         Err(error) => {

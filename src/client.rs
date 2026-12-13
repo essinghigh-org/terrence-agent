@@ -962,13 +962,13 @@ impl Client {
                 reason: "cloud metadata addresses are never allowed".to_owned(),
             });
         }
-        if !allow_private {
-            if let Some(reason) = addresses.iter().find_map(|ip| private_ip_reason(*ip)) {
-                return Err(ClientError::UnsafeUrl {
-                    value: url_label_url(url),
-                    reason: reason.to_owned(),
-                });
-            }
+        if !allow_private
+            && let Some(reason) = addresses.iter().find_map(|ip| private_ip_reason(*ip))
+        {
+            return Err(ClientError::UnsafeUrl {
+                value: url_label_url(url),
+                reason: reason.to_owned(),
+            });
         }
         Ok(addresses)
     }

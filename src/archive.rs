@@ -522,13 +522,13 @@ impl<W: Write> Write for LimitedWriter<W> {
 
 #[allow(dead_code)]
 fn private_output_file(path: &Path) -> Result<File> {
-    if let Ok(metadata) = fs::symlink_metadata(path) {
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            bail!(
-                "snapshot archive path is not a regular file: {}",
-                path.display()
-            );
-        }
+    if let Ok(metadata) = fs::symlink_metadata(path)
+        && (metadata.file_type().is_symlink() || !metadata.is_file())
+    {
+        bail!(
+            "snapshot archive path is not a regular file: {}",
+            path.display()
+        );
     }
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);

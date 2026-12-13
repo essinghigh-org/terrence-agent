@@ -289,10 +289,10 @@ pub(crate) fn validate_address(value: &str, allow_insecure_http: bool) -> Result
     if host.contains('%') {
         bail!("TERRENCE_ADDRESS host must not contain percent-encoded bytes");
     }
-    if !cfg!(test) {
-        if let Some(reason) = private_address_reason(host) {
-            bail!("TERRENCE_ADDRESS points to {reason}");
-        }
+    if !cfg!(test)
+        && let Some(reason) = private_address_reason(host)
+    {
+        bail!("TERRENCE_ADDRESS points to {reason}");
     }
     match address.scheme() {
         "https" => Ok(address),

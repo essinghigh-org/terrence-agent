@@ -1036,16 +1036,15 @@ impl Runner {
                                     .await
                                     .ok()
                                 };
-                                if !marker.is_file() {
-                                    if let Err(marker_error) =
+                                if !marker.is_file()
+                                    && let Err(marker_error) =
                                         persist_apply_marker(&marker, Some(&format_error(&error)))
-                                    {
-                                        warn!(
-                                            path = %marker.display(),
-                                            error = %marker_error,
-                                            "failed to persist canceled apply marker"
-                                        );
-                                    }
+                                {
+                                    warn!(
+                                        path = %marker.display(),
+                                        error = %marker_error,
+                                        "failed to persist canceled apply marker"
+                                    );
                                 }
                                 return Err(anyhow::Error::new(JobCanceled {
                                     reason: canceled.reason,
@@ -1055,21 +1054,20 @@ impl Runner {
                             Some(format_error(&error))
                         }
                     };
-                    if let Some(session) = native.as_ref() {
-                        if let Err(error) = self
+                    if let Some(session) = native.as_ref()
+                        && let Err(error) = self
                             .await_deadline(
                                 deadline,
                                 "upload native apply evidence",
                                 session.upload(&self.client, payload),
                             )
                             .await
-                        {
-                            let upload = format!("native apply evidence upload failed: {error}");
-                            apply_error = Some(match apply_error.take() {
-                                Some(original) => format!("{original}; {upload}"),
-                                None => upload,
-                            });
-                        }
+                    {
+                        let upload = format!("native apply evidence upload failed: {error}");
+                        apply_error = Some(match apply_error.take() {
+                            Some(original) => format!("{original}; {upload}"),
+                            None => upload,
+                        });
                     }
                     if let Err(error) = persist_apply_marker(&marker, apply_error.as_deref()) {
                         warn!(
@@ -1896,10 +1894,10 @@ fn registry_hostname(payload: &AgentJobPayload, container: &JobContainer) -> Str
     .into_iter()
     .flatten()
     {
-        if let Ok(url) = Url::parse(value) {
-            if let Some(host) = url.host_str() {
-                return host.to_owned();
-            }
+        if let Ok(url) = Url::parse(value)
+            && let Some(host) = url.host_str()
+        {
+            return host.to_owned();
         }
     }
     "terraform.example.com".to_owned()
@@ -2120,10 +2118,11 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for directory in std::env::split_paths(&path) {
         let candidate = directory.join(name);
-        if candidate.is_file() && is_executable(&candidate) {
-            if let Ok(path) = validate_secure_executable(&candidate, "PATH IaC binary", false) {
-                return Some(path);
-            }
+        if candidate.is_file()
+            && is_executable(&candidate)
+            && let Ok(path) = validate_secure_executable(&candidate, "PATH IaC binary", false)
+        {
+            return Some(path);
         }
     }
     None
