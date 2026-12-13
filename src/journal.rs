@@ -1,7 +1,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -15,6 +16,7 @@ use crate::protocol::{AgentJobPayload, CompletionData, CompletionJob, Phase};
 
 const JOURNAL_DIR: &str = "journal";
 const JOURNAL_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const IDLE_RESCAN: Duration = Duration::from_secs(15 * 60);
 const MAX_JOURNAL_RECORD_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Durable local execution states.  A record with a completion is safe to
@@ -126,6 +128,9 @@ impl JournalEntry {
 
 pub struct Journal {
     root: PathBuf,
+    // Only cache the absence of pending work. Retry payloads and credentials
+    // are never kept here. Each process starts with an unconditional scan.
+    idle: Mutex<Option<(SystemTime, Instant)>>,
 }
 
 impl Journal {
@@ -134,7 +139,10 @@ impl Journal {
         fs::create_dir_all(&root)
             .with_context(|| format!("create execution journal {}", root.display()))?;
         set_private_permissions(&root, 0o700)?;
-        let journal = Self { root };
+        let journal = Self {
+            root,
+            idle: Mutex::new(None),
+        };
         journal.prune_expired()?;
         Ok(journal)
     }
@@ -294,9 +302,15 @@ impl Journal {
     }
 
     /// Return records that still need a control-plane acknowledgement or local
-    /// cleanup. This is intentionally a small directory scan: one job produces
-    /// one record, and avoiding an index keeps recovery atomic and boring.
+    /// cleanup. Every journal write is an atomic rename. Directory changes
+    /// trigger a rescan, with a periodic fallback for external modifications.
     pub fn unfinished(&self) -> Result<Vec<JournalEntry>> {
+        let mut idle = self.idle.lock().unwrap_or_else(|lock| lock.into_inner());
+        let modified = fs::metadata(&self.root)?.modified()?;
+        if idle.is_some_and(|(seen, at)| modified == seen && at.elapsed() < IDLE_RESCAN) {
+            return Ok(Vec::new());
+        }
+        *idle = None;
         let mut entries = Vec::new();
         for item in fs::read_dir(&self.root)
             .with_context(|| format!("read execution journal {}", self.root.display()))?
@@ -305,26 +319,21 @@ impl Journal {
             if item.file_type()?.is_file()
                 && item.path().extension().and_then(|value| value.to_str()) == Some("json")
             {
-                entries.push(self.read(&item.path())?);
-            }
-        }
-        entries.sort_by(|left, right| left.manifest.job_id.cmp(&right.manifest.job_id));
-        Ok(entries
-            .into_iter()
-            .filter(|entry| {
+                let entry = self.read(&item.path())?;
                 if matches!(
                     entry.state,
-                    JournalState::Claimed
-                        | JournalState::CleanupDone
-                        | JournalState::RecoveryRequired
-                ) {
-                    return false;
+                    JournalState::Executing | JournalState::CompletionPending
+                ) || (entry.state == JournalState::CompletionAcked && !entry.retain_work_dir)
+                {
+                    entries.push(entry);
                 }
-                // A completion ACK with retained artifacts is intentionally
-                // terminal until an operator performs state recovery.
-                !(entry.state == JournalState::CompletionAcked && entry.retain_work_dir)
-            })
-            .collect())
+            }
+        }
+        if entries.is_empty() && fs::metadata(&self.root)?.modified()? == modified {
+            *idle = Some((modified, Instant::now()));
+        }
+        entries.sort_by(|left, right| left.manifest.job_id.cmp(&right.manifest.job_id));
+        Ok(entries)
     }
 
     fn update(
@@ -389,6 +398,10 @@ impl Journal {
         file.write_all(b"\n")?;
         file.sync_all().context("sync execution journal record")?;
         drop(file);
+        // Invalidate even on filesystems whose timestamp resolution cannot
+        // distinguish successive writes inside one poll interval.
+        let mut idle = self.idle.lock().unwrap_or_else(|lock| lock.into_inner());
+        *idle = None;
         fs::rename(&temporary, path)
             .with_context(|| format!("commit execution journal record {}", path.display()))?;
         sync_directory(&self.root);
@@ -734,6 +747,90 @@ mod tests {
         assert_eq!(done.state, JournalState::CleanupDone);
         assert!(done.completion().is_none());
         assert!(journal.unfinished().unwrap().is_empty());
+    }
+
+    #[test]
+    fn idle_poll_never_hides_our_writes_or_a_pending_recovery() {
+        let dir = tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let entry = journal.start(manifest(dir.path())).unwrap();
+        assert!(journal.unfinished().unwrap().is_empty());
+        let scanned = fs::metadata(&journal.root).unwrap().modified().unwrap();
+        let executing = journal.mark_executing(&entry).unwrap();
+        // Simulate several commits landing during one filesystem tick.
+        File::open(&journal.root)
+            .unwrap()
+            .set_modified(scanned)
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                journal.unfinished().unwrap()[0].state,
+                JournalState::Executing
+            );
+        }
+        let pending = journal
+            .record_completion(&executing, &completion(), None, false)
+            .unwrap();
+        let acked = journal.mark_completion_acked(&pending).unwrap();
+        assert_eq!(
+            journal.unfinished().unwrap()[0].state,
+            JournalState::CompletionAcked
+        );
+        journal.mark_cleanup_done(&acked).unwrap();
+        assert!(journal.unfinished().unwrap().is_empty());
+        assert!(journal.unfinished().unwrap().is_empty());
+
+        let external = Journal::open(dir.path()).unwrap();
+        let mut second = manifest(dir.path());
+        second.job_id = "another-job".into();
+        let claimed = external.start(second).unwrap();
+        external.mark_executing(&claimed).unwrap();
+        File::open(&journal.root)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(
+            journal.unfinished().unwrap()[0].manifest.job_id,
+            "another-job"
+        );
+    }
+
+    #[test]
+    #[ignore = "manual journal benchmark with 5000 recent completed jobs"]
+    fn idle_poll_benchmark() {
+        use std::time::Instant;
+        let dir = tempdir().unwrap();
+        let seed = Journal::open(dir.path()).unwrap();
+        for id in 0..5000 {
+            let mut job = manifest(dir.path());
+            job.job_id = format!("job-{id}");
+            let record = JournalFile {
+                manifest: job,
+                state: JournalState::CleanupDone,
+                retain_work_dir: false,
+                completion: None,
+            };
+            fs::write(
+                seed.path_for_job(&record.manifest.job_id),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+        }
+        let start = Instant::now();
+        let journal = Journal::open(dir.path()).unwrap();
+        assert!(journal.unfinished().unwrap().is_empty());
+        let first = start.elapsed();
+        let mut polls = [Duration::ZERO; 15];
+        for p in &mut polls {
+            let start = Instant::now();
+            assert!(journal.unfinished().unwrap().is_empty());
+            *p = start.elapsed();
+        }
+        polls.sort();
+        eprintln!(
+            "5000 completed jobs, first scan {first:?}, median idle poll {:?}",
+            polls[7]
+        );
     }
 
     #[test]

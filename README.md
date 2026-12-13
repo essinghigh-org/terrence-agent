@@ -87,6 +87,12 @@ Each job records its private work directory in the journal before running any co
 
 Some older controllers use one job ID for both plan and apply. The same agent can advance that job to apply once the plan is acknowledged and cleaned up. A different run, a stale lease or a repeated apply cannot restart the job.
 
+### Measuring idle polling
+
+The agent scans the journal when it starts. After an empty scan it can skip reloading completed records until the directory changes or 15 minutes pass. Local writes invalidate the result even on filesystems with coarse timestamps. Pending completions always stay on the retry path.
+
+Run `cargo test --release --locked -- idle_poll_benchmark --ignored --nocapture` to create 5,000 synthetic completed records in temporary storage and time 15 idle checks. Five alternating release-build trials on Linux with tmpfs measured a median of 16.72 ms per unchanged check before this change and 0.33 µs after it. Initial discovery still took about 20 ms. These timings cover local journal work only. The agent's polling interval and network traffic are unchanged.
+
 ## Native policy
 
 Native tfpolicy execution requires the matching Terrence server update and an operator-supplied licensed plugin. Follow the server's [native runtime setup](https://github.com/essinghigh-org/terrence/blob/491d069af40b4d8333abfd361e28d01f3cfd0e84/tools/tfpolicy-engine/HANDOFF.md), then set `TERRENCE_AGENT_NATIVE_POLICY_PROFILE` to that JSON profile shape on the agent host. Keep `TERRENCE_AGENT_SANDBOX=true`. Linux Landlock ABI 6, zero capabilities, disabled core dumps and an already delegated cgroup with finite PID/memory limits are required. The shipped service/container examples do not establish cgroup delegation automatically.
