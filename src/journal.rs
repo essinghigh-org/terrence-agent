@@ -1,7 +1,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -11,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::manifest::ExecutionManifest;
-use crate::protocol::{CompletionData, CompletionJob};
+use crate::protocol::{APPLY_NOT_STARTED, AgentJobPayload, CompletionData, CompletionJob, Phase};
 
 const JOURNAL_DIR: &str = "journal";
 const JOURNAL_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const IDLE_RESCAN: Duration = Duration::from_secs(15 * 60);
 const MAX_JOURNAL_RECORD_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Durable local execution states.  A record with a completion is safe to
@@ -68,6 +70,14 @@ impl StoredCompletion {
 struct JournalFile {
     manifest: ExecutionManifest,
     state: JournalState,
+    /// Older agents could execute an apply without recording its directory.
+    /// Only a positive marker proves commands could not have started.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    awaiting_work_dir: bool,
+    /// A bound standard apply is still downloading or verifying its plan.
+    /// Absence means "possibly started", including on older journals.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    preparing_apply: bool,
     /// Keep the opaque run directory after the completion ACK for an
     /// operator/state-recovery workflow. Older records default to cleanup.
     #[serde(default)]
@@ -82,12 +92,42 @@ pub struct JournalEntry {
     pub manifest: ExecutionManifest,
     pub state: JournalState,
     pub retain_work_dir: bool,
+    awaiting_work_dir: bool,
+    preparing_apply: bool,
     completion: Option<CompletionJob>,
 }
 
 impl JournalEntry {
     pub fn completion(&self) -> Option<&CompletionJob> {
         self.completion.as_ref()
+    }
+
+    pub fn apply_may_have_started(&self) -> bool {
+        self.manifest.phase == "apply"
+            && self.state == JournalState::Executing
+            && if self.manifest.work_dir.is_none() {
+                !self.awaiting_work_dir
+            } else {
+                self.manifest.native_policy || !self.preparing_apply
+            }
+    }
+
+    // Legacy controllers can use one job ID for both phases. Only a fully
+    // acknowledged, cleaned plan can advance. Replacing its record atomically
+    // makes this a one-way transition: neither phase can then run twice.
+    fn accepts_legacy_apply(&self, job: &AgentJobPayload) -> bool {
+        self.state == JournalState::CleanupDone
+            && !self.retain_work_dir
+            && self.manifest.phase == "plan"
+            && !self.manifest.native_policy
+            && job.phase == Phase::Apply
+            && job.data.operation == "apply"
+            && job.apply.is_some()
+            && job.data.plan_job_id.is_none()
+            && job.data.native_policy_url.is_none()
+            && job.data.native_result_url.is_none()
+            && job.data.fencing_token >= self.manifest.fencing_token
+            && job.matches_plan_source(&self.manifest.run_id, &self.manifest.job_id)
     }
 
     /// Unfenced effects must never be relabeled with a newer claim's fence.
@@ -108,6 +148,9 @@ impl JournalEntry {
 
 pub struct Journal {
     root: PathBuf,
+    // Only cache the absence of pending work. Retry payloads and credentials
+    // are never kept here. Each process starts with an unconditional scan.
+    idle: Mutex<Option<(SystemTime, Instant)>>,
 }
 
 impl Journal {
@@ -116,24 +159,54 @@ impl Journal {
         fs::create_dir_all(&root)
             .with_context(|| format!("create execution journal {}", root.display()))?;
         set_private_permissions(&root, 0o700)?;
-        let journal = Self { root };
+        let journal = Self {
+            root,
+            idle: Mutex::new(None),
+        };
         journal.prune_expired()?;
         Ok(journal)
     }
 
+    pub fn claim(&self, payload: &AgentJobPayload) -> Result<JournalEntry> {
+        self.start_claim(ExecutionManifest::from_payload(payload)?, Some(payload))
+    }
+
+    #[cfg(test)]
     pub fn start(&self, manifest: ExecutionManifest) -> Result<JournalEntry> {
+        self.start_claim(manifest, None)
+    }
+
+    fn start_claim(
+        &self,
+        mut manifest: ExecutionManifest,
+        payload: Option<&AgentJobPayload>,
+    ) -> Result<JournalEntry> {
         let path = self.path_for_job(&manifest.job_id);
-        if path.exists() {
+        if path.try_exists()? {
             let mut existing = self.read(&path)?;
+            if payload.is_some_and(|job| existing.accepts_legacy_apply(job)) {
+                existing.manifest = manifest;
+                return self.update(&existing, JournalState::Claimed, None);
+            }
+            if let Some(payload) = payload
+                && !existing.manifest.fingerprint.starts_with("v2:")
+            {
+                manifest.include_previous_fingerprints(payload)?;
+            }
             let legacy = existing.manifest.fencing_token == 0
                 && !existing.manifest.native_policy
                 && !manifest.native_policy
                 && manifest.legacy_fingerprint.as_deref()
                     == Some(existing.manifest.fingerprint.as_str());
-            if !legacy
-                && (existing.manifest.fingerprint != manifest.fingerprint
-                    || existing.manifest.fencing_token != manifest.fencing_token
-                    || existing.manifest.native_policy != manifest.native_policy)
+            let previous = manifest.fenced_fingerprint.as_deref()
+                == Some(existing.manifest.fingerprint.as_str());
+            if existing.manifest.job_id != manifest.job_id
+                || existing.manifest.run_id != manifest.run_id
+                || existing.manifest.phase != manifest.phase
+                || existing.manifest.native_policy != manifest.native_policy
+                || (!legacy
+                    && (existing.manifest.fencing_token != manifest.fencing_token
+                        || (!previous && existing.manifest.fingerprint != manifest.fingerprint)))
             {
                 bail!(
                     "job {} has a different execution fingerprint in the local journal",
@@ -143,7 +216,7 @@ impl Journal {
             // Only a claimed record is known to have had no side effects.
             // Adopt its current lease before first execution; all later legacy
             // states retain their original record and are never executed again.
-            if legacy && existing.state == JournalState::Claimed {
+            if (legacy || previous) && existing.state == JournalState::Claimed {
                 existing.manifest = manifest;
                 return self.update(&existing, JournalState::Claimed, None);
             }
@@ -152,6 +225,8 @@ impl Journal {
         let file = JournalFile {
             manifest,
             state: JournalState::Claimed,
+            awaiting_work_dir: false,
+            preparing_apply: false,
             retain_work_dir: false,
             completion: None,
         };
@@ -163,7 +238,7 @@ impl Journal {
         self.update(entry, JournalState::Executing, None)
     }
 
-    /// Bind the opaque directory durably before a native command can mutate
+    /// Bind the opaque directory durably before a command can mutate
     /// infrastructure. A crash must not lose the only path to its state.
     pub fn bind_work_dir(&self, manifest: &ExecutionManifest, directory: &Path) -> Result<()> {
         let mut entry = self.read(&self.path_for_job(&manifest.job_id))?;
@@ -175,9 +250,33 @@ impl Journal {
                 .as_deref()
                 .is_some_and(|path| path != directory)
         {
-            bail!("native execution directory does not match its durable claim");
+            bail!("execution directory does not match its durable claim");
+        }
+        if entry.awaiting_work_dir && entry.manifest.work_dir.is_none() {
+            entry.preparing_apply =
+                entry.manifest.phase == "apply" && !entry.manifest.native_policy;
         }
         entry.manifest.work_dir = Some(directory.to_owned());
+        self.update(&entry, JournalState::Executing, None)?;
+        Ok(())
+    }
+
+    /// Cross the point of no return before dispatching a standard apply.
+    /// Never regenerate the preparation marker on redelivery or a rebind.
+    pub fn begin_standard_apply(
+        &self,
+        manifest: &ExecutionManifest,
+        directory: &Path,
+    ) -> Result<()> {
+        let mut entry = self.read(&self.path_for_job(&manifest.job_id))?;
+        if entry.state != JournalState::Executing
+            || !entry.preparing_apply
+            || entry.manifest.fingerprint != manifest.fingerprint
+            || entry.manifest.work_dir.as_deref() != Some(directory)
+        {
+            bail!("standard apply does not match a prepared execution");
+        }
+        entry.preparing_apply = false;
         self.update(&entry, JournalState::Executing, None)?;
         Ok(())
     }
@@ -193,6 +292,8 @@ impl Journal {
         let entry = JournalEntry {
             manifest,
             state: entry.state,
+            awaiting_work_dir: false,
+            preparing_apply: false,
             retain_work_dir,
             completion: entry.completion.clone(),
         };
@@ -206,6 +307,23 @@ impl Journal {
     pub fn mark_completion_acked(&self, entry: &JournalEntry) -> Result<JournalEntry> {
         // Once the server has acknowledged the completion, no retry payload
         // is needed; keep only the manifest until the run directory is gone.
+        if !entry.retain_work_dir
+            && entry.manifest.phase == "apply"
+            && entry.manifest.work_dir.is_some()
+            && entry.completion.as_ref().is_some_and(|job| {
+                job.data.state_recovery_required
+                    || (matches!(job.status, "errored" | "canceled")
+                        && !job.data.state_recovered
+                        && job.data.lifecycle.as_deref() != Some(APPLY_NOT_STARTED))
+            })
+        {
+            // An older journal can report a false or absent recovery flag
+            // without proving it never ran. Acknowledge the original wire
+            // payload, but don't remove the operator's only local evidence.
+            let mut retained = entry.clone();
+            retained.retain_work_dir = true;
+            return self.update(&retained, JournalState::CompletionAcked, None);
+        }
         self.update(entry, JournalState::CompletionAcked, None)
     }
 
@@ -249,9 +367,15 @@ impl Journal {
     }
 
     /// Return records that still need a control-plane acknowledgement or local
-    /// cleanup. This is intentionally a small directory scan: one job produces
-    /// one record, and avoiding an index keeps recovery atomic and boring.
+    /// cleanup. Every journal write is an atomic rename. Directory changes
+    /// trigger a rescan, with a periodic fallback for external modifications.
     pub fn unfinished(&self) -> Result<Vec<JournalEntry>> {
+        let mut idle = self.idle.lock().unwrap_or_else(|lock| lock.into_inner());
+        let modified = fs::metadata(&self.root)?.modified()?;
+        if idle.is_some_and(|(seen, at)| modified == seen && at.elapsed() < IDLE_RESCAN) {
+            return Ok(Vec::new());
+        }
+        *idle = None;
         let mut entries = Vec::new();
         for item in fs::read_dir(&self.root)
             .with_context(|| format!("read execution journal {}", self.root.display()))?
@@ -260,26 +384,21 @@ impl Journal {
             if item.file_type()?.is_file()
                 && item.path().extension().and_then(|value| value.to_str()) == Some("json")
             {
-                entries.push(self.read(&item.path())?);
-            }
-        }
-        entries.sort_by(|left, right| left.manifest.job_id.cmp(&right.manifest.job_id));
-        Ok(entries
-            .into_iter()
-            .filter(|entry| {
+                let entry = self.read(&item.path())?;
                 if matches!(
                     entry.state,
-                    JournalState::Claimed
-                        | JournalState::CleanupDone
-                        | JournalState::RecoveryRequired
-                ) {
-                    return false;
+                    JournalState::Executing | JournalState::CompletionPending
+                ) || (entry.state == JournalState::CompletionAcked && !entry.retain_work_dir)
+                {
+                    entries.push(entry);
                 }
-                // A completion ACK with retained artifacts is intentionally
-                // terminal until an operator performs state recovery.
-                !(entry.state == JournalState::CompletionAcked && entry.retain_work_dir)
-            })
-            .collect())
+            }
+        }
+        if entries.is_empty() && fs::metadata(&self.root)?.modified()? == modified {
+            *idle = Some((modified, Instant::now()));
+        }
+        entries.sort_by(|left, right| left.manifest.job_id.cmp(&right.manifest.job_id));
+        Ok(entries)
     }
 
     fn update(
@@ -291,6 +410,11 @@ impl Journal {
         let file = JournalFile {
             manifest: entry.manifest.clone(),
             state,
+            // bind_work_dir clears this marker in the same atomic write
+            // that publishes the directory, before the runner can proceed.
+            awaiting_work_dir: state == JournalState::Executing
+                && entry.manifest.work_dir.is_none(),
+            preparing_apply: state == JournalState::Executing && entry.preparing_apply,
             retain_work_dir: entry.retain_work_dir,
             completion,
         };
@@ -303,6 +427,8 @@ impl Journal {
         Ok(JournalEntry {
             manifest: file.manifest,
             state: file.state,
+            awaiting_work_dir: file.awaiting_work_dir,
+            preparing_apply: file.preparing_apply,
             retain_work_dir: file.retain_work_dir,
             completion: file
                 .completion
@@ -344,9 +470,19 @@ impl Journal {
         file.write_all(b"\n")?;
         file.sync_all().context("sync execution journal record")?;
         drop(file);
+        // Invalidate even on filesystems whose timestamp resolution cannot
+        // distinguish successive writes inside one poll interval.
+        let mut idle = self.idle.lock().unwrap_or_else(|lock| lock.into_inner());
+        *idle = None;
         fs::rename(&temporary, path)
             .with_context(|| format!("commit execution journal record {}", path.display()))?;
-        sync_directory(&self.root);
+        // A stale preparation marker after a power loss could misclassify
+        // an apply that already changed infrastructure. Fail before dispatch
+        // if the rename cannot be made durable.
+        #[cfg(unix)]
+        File::open(&self.root)?
+            .sync_all()
+            .context("sync execution journal directory")?;
         Ok(())
     }
 
@@ -402,15 +538,6 @@ fn set_private_mode(options: &mut OpenOptions, mode: u32) {
     let _ = (options, mode);
 }
 
-fn sync_directory(path: &Path) {
-    #[cfg(unix)]
-    if let Ok(directory) = File::open(path) {
-        let _ = directory.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,6 +548,7 @@ mod tests {
     fn manifest(root: &Path) -> ExecutionManifest {
         ExecutionManifest {
             legacy_fingerprint: None,
+            fenced_fingerprint: None,
             fencing_token: 1,
             native_policy: false,
             job_id: "job-1".to_owned(),
@@ -464,6 +592,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn acknowledging_legacy_apply_error_preserves_local_work_without_claiming_not_started() {
+        let directory = tempdir().unwrap();
+        let journal = Journal::open(directory.path()).unwrap();
+        let mut job = manifest(directory.path());
+        for (name, lifecycle, state_recovered, requires_recovery, retain) in [
+            (
+                "legacy-restart",
+                Some("agent_restarted"),
+                false,
+                false,
+                true,
+            ),
+            ("legacy-error", None, false, false, true),
+            ("upload-error", None, true, true, true),
+            ("proved", Some(APPLY_NOT_STARTED), false, false, false),
+        ] {
+            job.job_id = name.to_owned();
+            let mut original = completion();
+            original.status = "errored";
+            original.data.lifecycle = lifecycle.map(str::to_owned);
+            original.data.state_recovered = state_recovered;
+            original.data.state_recovery_required = requires_recovery;
+            original.data.state = None;
+            original.data.json_state = None;
+            original.data.fencing_token = Some(job.fencing_token);
+            let claim = journal.start(job.clone()).unwrap();
+            journal
+                .record_completion(&claim, &original, job.work_dir.clone(), false)
+                .unwrap();
+            let reopened = Journal::open(directory.path()).unwrap();
+            let pending = reopened.start(job.clone()).unwrap();
+            let wire = serde_json::to_value(pending.completion().unwrap()).unwrap();
+            assert_eq!(wire["data"]["lifecycle"].as_str(), lifecycle);
+            assert_eq!(wire["data"]["state_recovery_required"], requires_recovery);
+            assert_eq!(wire["data"]["state_recovered"], state_recovered);
+            assert!(wire["data"].get("state").is_none());
+            let acked = reopened.mark_completion_acked(&pending).unwrap();
+            assert_eq!(acked.retain_work_dir, retain);
+            assert!(acked.completion().is_none());
+        }
+    }
+
     #[tokio::test]
     async fn unfenced_effects_are_retained_without_replay_cleanup_or_reexecution() {
         for pending in [false, true] {
@@ -484,28 +655,9 @@ mod tests {
             }
             // A nonregistered client cannot acknowledge completion. Recovery
             // must return without any network submission or directory cleanup.
-            let client = crate::client::Client::new(crate::config::Config {
-                address: "https://example.test".to_owned(),
-                token: crate::config::SecretString::new("test-token").unwrap(),
-                token_file: None,
-                display_name: "test".to_owned(),
-                hostname: "test".to_owned(),
-                instance_id: "11111111-1111-4111-8111-111111111111".to_owned(),
-                session_id: "22222222-2222-4222-8222-222222222222".to_owned(),
-                data_dir: directory.path().to_owned(),
-                cache_dir: directory.path().join("cache"),
-                single: false,
-                sandbox: false,
-                check_interval: Duration::from_secs(1),
-                log_level: "info".to_owned(),
-                log_json: false,
-                accept: "plan,apply".to_owned(),
-                max_parallelism: 64,
-                terraform_path: None,
-                tofu_path: None,
-                landlock_runner: None,
-            })
-            .unwrap();
+            let config =
+                crate::config::tests::test_config("https://example.test", directory.path());
+            let client = crate::client::Client::new(config).unwrap();
             let runner = crate::runner::Runner::new(client.clone());
             crate::finish_journal_entry(
                 &client,
@@ -688,6 +840,92 @@ mod tests {
         assert_eq!(done.state, JournalState::CleanupDone);
         assert!(done.completion().is_none());
         assert!(journal.unfinished().unwrap().is_empty());
+    }
+
+    #[test]
+    fn idle_poll_never_hides_our_writes_or_a_pending_recovery() {
+        let dir = tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let entry = journal.start(manifest(dir.path())).unwrap();
+        assert!(journal.unfinished().unwrap().is_empty());
+        let scanned = fs::metadata(&journal.root).unwrap().modified().unwrap();
+        let executing = journal.mark_executing(&entry).unwrap();
+        // Simulate several commits landing during one filesystem tick.
+        File::open(&journal.root)
+            .unwrap()
+            .set_modified(scanned)
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                journal.unfinished().unwrap()[0].state,
+                JournalState::Executing
+            );
+        }
+        let pending = journal
+            .record_completion(&executing, &completion(), None, false)
+            .unwrap();
+        let acked = journal.mark_completion_acked(&pending).unwrap();
+        assert_eq!(
+            journal.unfinished().unwrap()[0].state,
+            JournalState::CompletionAcked
+        );
+        journal.mark_cleanup_done(&acked).unwrap();
+        assert!(journal.unfinished().unwrap().is_empty());
+        assert!(journal.unfinished().unwrap().is_empty());
+
+        let external = Journal::open(dir.path()).unwrap();
+        let mut second = manifest(dir.path());
+        second.job_id = "another-job".into();
+        let claimed = external.start(second).unwrap();
+        external.mark_executing(&claimed).unwrap();
+        File::open(&journal.root)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(
+            journal.unfinished().unwrap()[0].manifest.job_id,
+            "another-job"
+        );
+    }
+
+    #[test]
+    #[ignore = "manual journal benchmark with 5000 recent completed jobs"]
+    fn idle_poll_benchmark() {
+        use std::time::Instant;
+        let dir = tempdir().unwrap();
+        let seed = Journal::open(dir.path()).unwrap();
+        for id in 0..5000 {
+            let mut job = manifest(dir.path());
+            job.job_id = format!("job-{id}");
+            let record = JournalFile {
+                manifest: job,
+                state: JournalState::CleanupDone,
+                awaiting_work_dir: false,
+                preparing_apply: false,
+                retain_work_dir: false,
+                completion: None,
+            };
+            fs::write(
+                seed.path_for_job(&record.manifest.job_id),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+        }
+        let start = Instant::now();
+        let journal = Journal::open(dir.path()).unwrap();
+        assert!(journal.unfinished().unwrap().is_empty());
+        let first = start.elapsed();
+        let mut polls = [Duration::ZERO; 15];
+        for p in &mut polls {
+            let start = Instant::now();
+            assert!(journal.unfinished().unwrap().is_empty());
+            *p = start.elapsed();
+        }
+        polls.sort();
+        eprintln!(
+            "5000 completed jobs, first scan {first:?}, median idle poll {:?}",
+            polls[7]
+        );
     }
 
     #[test]

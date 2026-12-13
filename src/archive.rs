@@ -1,7 +1,5 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-#[cfg(test)]
-use std::io::Cursor;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -25,25 +23,17 @@ pub const MAX_ARCHIVE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_SNAPSHOT_SOURCE_BYTES: u64 = MAX_EXTRACTED_BYTES;
 
 const MAX_GZIP_EXPANSION_RATIO: u64 = 1_000;
+const MAX_TAR_PADDING_BYTES: u64 = 1024 * 1024;
 
-/// Extract a gzip-compressed tar archive held in memory.
-///
-/// New callers should prefer [`extract_tar_gz_file`] so the compressed archive
-/// is never materialized in the process heap.
-#[cfg(test)]
-pub fn extract_tar_gz(bytes: &[u8], destination: &Path) -> Result<()> {
-    if bytes.len() as u64 > MAX_SNAPSHOT_BYTES as u64 {
-        bail!(
-            "compressed archive exceeds the {} byte limit",
-            MAX_SNAPSHOT_BYTES
-        );
-    }
-    extract_tar_gz_reader(Cursor::new(bytes), destination)
+#[derive(Debug, Eq, PartialEq)]
+pub enum ArchiveRoot {
+    Explicit,
+    Implicit,
 }
 
 /// Extract a gzip-compressed tar archive directly from a file.
 #[allow(dead_code)]
-pub fn extract_tar_gz_file(archive_path: &Path, destination: &Path) -> Result<()> {
+pub fn extract_tar_gz_file(archive_path: &Path, destination: &Path) -> Result<ArchiveRoot> {
     let metadata = fs::metadata(archive_path)
         .with_context(|| format!("stat archive {}", archive_path.display()))?;
     if !metadata.is_file() {
@@ -63,7 +53,7 @@ pub fn extract_tar_gz_file(archive_path: &Path, destination: &Path) -> Result<()
     extract_tar_gz_reader(file, destination)
 }
 
-fn extract_tar_gz_reader<R: Read>(reader: R, destination: &Path) -> Result<()> {
+fn extract_tar_gz_reader<R: Read>(reader: R, destination: &Path) -> Result<ArchiveRoot> {
     fs::create_dir_all(destination)
         .with_context(|| format!("create extraction directory {}", destination.display()))?;
     let destination = fs::canonicalize(destination).with_context(|| {
@@ -79,6 +69,7 @@ fn extract_tar_gz_reader<R: Read>(reader: R, destination: &Path) -> Result<()> {
     let mut decoded = CountingReader::new(decoder);
     let mut archive = Archive::new(&mut decoded);
     let mut state = ExtractionState::new(destination);
+    let mut root = ArchiveRoot::Implicit;
 
     for entry in archive.entries().context("read tar archive entries")? {
         let mut entry = entry.context("read tar archive entry")?;
@@ -88,7 +79,11 @@ fn extract_tar_gz_reader<R: Read>(reader: R, destination: &Path) -> Result<()> {
         }
 
         let entry_type = entry.header().entry_type();
-        let relative = validate_entry_path(&entry.path().context("read tar entry path")?)?;
+        let path = entry.path().context("read tar entry path")?;
+        if path.starts_with(".") {
+            root = ArchiveRoot::Explicit;
+        }
+        let relative = validate_entry_path(&path)?;
         let entry_size = entry.header().size().context("read tar entry size")?;
         if entry_size > MAX_ARCHIVE_FILE_BYTES {
             bail!(
@@ -155,8 +150,16 @@ fn extract_tar_gz_reader<R: Read>(reader: R, destination: &Path) -> Result<()> {
             set_private_file(&output, true)?;
         }
     }
-    #[allow(clippy::drop_non_drop)]
-    drop(archive);
+    // tar stops on the first zero block. Reach gzip EOF so flate2 checks
+    // the CRC and size, allowing normal tar record padding with a hard cap.
+    let padding = io::copy(
+        &mut decoded.by_ref().take(MAX_TAR_PADDING_BYTES + 1),
+        &mut io::sink(),
+    )
+    .context("verify gzip trailer")?;
+    if padding > MAX_TAR_PADDING_BYTES {
+        bail!("tar padding exceeds {MAX_TAR_PADDING_BYTES} bytes");
+    }
 
     let decompressed_bytes = decoded.bytes_read;
     let compressed_bytes = decoded.inner.get_ref().bytes_read;
@@ -165,10 +168,10 @@ fn extract_tar_gz_reader<R: Read>(reader: R, destination: &Path) -> Result<()> {
     {
         bail!("gzip archive expands beyond the {MAX_GZIP_EXPANSION_RATIO}:1 ratio");
     }
-    Ok(())
+    Ok(root)
 }
 
-pub fn flatten_single_directory(destination: &Path) -> Result<()> {
+pub fn flatten_single_directory(destination: &Path, working_directory: &Path) -> Result<()> {
     let destination = fs::canonicalize(destination)
         .with_context(|| format!("canonicalize extracted directory {}", destination.display()))?;
     let mut entries = fs::read_dir(&destination)
@@ -180,6 +183,11 @@ pub fn flatten_single_directory(destination: &Path) -> Result<()> {
         return Ok(());
     }
     let inner = inner_entry.path();
+    if !working_directory.as_os_str().is_empty()
+        && (destination.join(working_directory).exists() || !inner.join(working_directory).is_dir())
+    {
+        return Ok(());
+    }
     for entry in fs::read_dir(&inner)? {
         let entry = entry?;
         let target = destination.join(entry.file_name());
@@ -193,14 +201,6 @@ pub fn flatten_single_directory(destination: &Path) -> Result<()> {
     }
     fs::remove_dir(inner)?;
     Ok(())
-}
-
-/// Pack a snapshot into a bounded in-memory buffer for unit tests.
-#[cfg(test)]
-pub fn pack_tar_gz(source: &Path) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    pack_tar_gz_into(source, &mut bytes)?;
-    Ok(bytes)
 }
 
 /// Pack a snapshot directly to a private file, enforcing the output cap.
@@ -522,13 +522,13 @@ impl<W: Write> Write for LimitedWriter<W> {
 
 #[allow(dead_code)]
 fn private_output_file(path: &Path) -> Result<File> {
-    if let Ok(metadata) = fs::symlink_metadata(path) {
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            bail!(
-                "snapshot archive path is not a regular file: {}",
-                path.display()
-            );
-        }
+    if let Ok(metadata) = fs::symlink_metadata(path)
+        && (metadata.file_type().is_symlink() || !metadata.is_file())
+    {
+        bail!(
+            "snapshot archive path is not a regular file: {}",
+            path.display()
+        );
     }
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -582,7 +582,21 @@ fn file_mode(_metadata: &fs::Metadata) -> u32 {
 mod tests {
     use super::*;
     use std::fs;
-    use tempfile::tempdir;
+    use tempfile::{TempDir, tempdir};
+
+    fn round_trip(source: &Path) -> TempDir {
+        let staging = tempdir().unwrap();
+        let archive = staging.path().join("snapshot.tgz");
+        pack_tar_gz_file(source, &archive).unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&archive).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let destination = tempdir().unwrap();
+        extract_tar_gz_file(&archive, destination.path()).unwrap();
+        destination
+    }
 
     #[test]
     fn rejects_traversal_and_path_limits() {
@@ -598,30 +612,19 @@ mod tests {
     }
 
     #[test]
-    fn extracts_and_flattens_git_style_archives() {
+    fn extracts_long_paths_and_flattens_git_style_archives() {
         let source = tempdir().unwrap();
-        fs::create_dir_all(source.path().join("repo")).unwrap();
-        fs::write(source.path().join("repo/main.tf"), b"resource {} ").unwrap();
-        let archive = pack_tar_gz(source.path()).unwrap();
-        let destination = tempdir().unwrap();
-        extract_tar_gz(&archive, destination.path()).unwrap();
-        flatten_single_directory(destination.path()).unwrap();
-        assert!(destination.path().join("main.tf").exists());
-        assert!(!destination.path().join("repo").exists());
-    }
-
-    #[test]
-    fn handles_long_paths_with_tar_metadata() {
-        let source = tempdir().unwrap();
+        let repo = source.path().join("repo");
+        fs::create_dir(&repo).unwrap();
         let long_name = format!("{}.tf", "a".repeat(140));
-        fs::write(source.path().join(&long_name), b"resource {} ").unwrap();
-        let archive = pack_tar_gz(source.path()).unwrap();
-        let destination = tempdir().unwrap();
-        extract_tar_gz(&archive, destination.path()).unwrap();
+        fs::write(repo.join(&long_name), b"resource {}").unwrap();
+        let destination = round_trip(source.path());
+        flatten_single_directory(destination.path(), Path::new("")).unwrap();
         assert_eq!(
             fs::read(destination.path().join(long_name)).unwrap(),
-            b"resource {} "
+            b"resource {}"
         );
+        assert!(!destination.path().join("repo").exists());
     }
 
     #[test]
@@ -632,152 +635,154 @@ mod tests {
         fs::write(source.path().join("secrets/token"), b"secret").unwrap();
         fs::write(source.path().join("tmp/noise"), b"noise").unwrap();
         fs::write(source.path().join("tfplan"), b"plan").unwrap();
-        let archive = pack_tar_gz(source.path()).unwrap();
-        let destination = tempdir().unwrap();
-        extract_tar_gz(&archive, destination.path()).unwrap();
-        assert!(destination.path().join("tfplan").exists());
+        let destination = round_trip(source.path());
+        let plan = destination.path().join("tfplan");
+        assert_eq!(fs::read(&plan).unwrap(), b"plan");
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&plan).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert!(!destination.path().join("secrets/token").exists());
         assert!(!destination.path().join("tmp/noise").exists());
     }
 
     #[test]
-    fn snapshot_archives_are_deterministic() {
-        let source = tempdir().unwrap();
-        fs::create_dir_all(source.path().join("nested")).unwrap();
-        fs::write(source.path().join("nested/file"), b"snapshot").unwrap();
-        fs::write(source.path().join("root"), b"root").unwrap();
+    fn equivalent_trees_produce_identical_snapshots_despite_metadata_changes() {
+        let staging = tempdir().unwrap();
+        let pack = |name: &str, paths: [&str; 2], modified| {
+            let source = tempdir().unwrap();
+            for path in paths {
+                let mut file = File::create(source.path().join(path)).unwrap();
+                file.write_all(path.as_bytes()).unwrap();
+                file.set_modified(modified).unwrap();
+            }
+            let archive = staging.path().join(name);
+            pack_tar_gz_file(source.path(), &archive).unwrap();
+            fs::read(archive).unwrap()
+        };
         assert_eq!(
-            pack_tar_gz(source.path()).unwrap(),
-            pack_tar_gz(source.path()).unwrap()
+            pack(
+                "first.tgz",
+                ["main.tf", "variables.tf"],
+                std::time::UNIX_EPOCH
+            ),
+            pack(
+                "second.tgz",
+                ["variables.tf", "main.tf"],
+                std::time::SystemTime::now()
+            ),
         );
     }
 
     #[test]
-    fn rejects_duplicate_and_colliding_entries() {
-        let destination = tempdir().unwrap();
-        let mut bytes = Vec::new();
-        {
-            let encoder = GzEncoder::new(&mut bytes, Compression::default());
-            let mut builder = Builder::new(encoder);
-            let mut header = normalized_header(EntryType::Regular, 1, 0o600);
-            builder.append_data(&mut header, "same", &b"a"[..]).unwrap();
-            let mut duplicate = normalized_header(EntryType::Regular, 1, 0o600);
-            builder
-                .append_data(&mut duplicate, "same", &b"b"[..])
-                .unwrap();
-            builder.into_inner().unwrap().finish().unwrap();
-        }
-        assert!(extract_tar_gz(&bytes, destination.path()).is_err());
-
-        let destination = tempdir().unwrap();
-        let mut bytes = Vec::new();
-        {
-            let encoder = GzEncoder::new(&mut bytes, Compression::default());
-            let mut builder = Builder::new(encoder);
-            let mut header = normalized_header(EntryType::Regular, 1, 0o600);
-            builder.append_data(&mut header, "same", &b"a"[..]).unwrap();
-            let mut child = normalized_header(EntryType::Regular, 1, 0o600);
-            builder
-                .append_data(&mut child, "same/child", &b"b"[..])
-                .unwrap();
-            builder.into_inner().unwrap().finish().unwrap();
-        }
-        assert!(extract_tar_gz(&bytes, destination.path()).is_err());
-    }
-
-    #[test]
-    fn extraction_uses_private_permissions_and_rejects_symlink_escape() {
-        let source = tempdir().unwrap();
-        fs::write(source.path().join("file"), b"secret").unwrap();
-        let archive = pack_tar_gz(source.path()).unwrap();
-        let destination = tempdir().unwrap();
-        extract_tar_gz(&archive, destination.path()).unwrap();
-        #[cfg(unix)]
-        {
-            assert_eq!(
-                fs::metadata(destination.path().join("file"))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
-        }
-
-        #[cfg(unix)]
-        {
+    fn rejects_duplicate_and_colliding_entries_without_overwriting_the_original() {
+        for second in ["same", "same/child"] {
             let destination = tempdir().unwrap();
-            let outside = tempdir().unwrap();
-            std::os::unix::fs::symlink(outside.path(), destination.path().join("escape")).unwrap();
-            let mut bytes = Vec::new();
-            {
-                let encoder = GzEncoder::new(&mut bytes, Compression::default());
-                let mut builder = Builder::new(encoder);
+            let mut builder = Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+            for (path, data) in [("same", b"a"), (second, b"b")] {
                 let mut header = normalized_header(EntryType::Regular, 1, 0o600);
-                builder
-                    .append_data(&mut header, "escape/file", &b"x"[..])
-                    .unwrap();
-                builder.into_inner().unwrap().finish().unwrap();
+                builder.append_data(&mut header, path, &data[..]).unwrap();
             }
-            assert!(extract_tar_gz(&bytes, destination.path()).is_err());
-            assert!(!outside.path().join("file").exists());
+            let bytes = builder.into_inner().unwrap().finish().unwrap();
+            assert!(extract_tar_gz_reader(bytes.as_slice(), destination.path()).is_err());
+            assert_eq!(fs::read(destination.path().join("same")).unwrap(), b"a");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extraction_rejects_symlink_escape() {
+        let destination = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), destination.path().join("escape")).unwrap();
+        let mut builder = Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+        let mut header = normalized_header(EntryType::Regular, 1, 0o600);
+        builder
+            .append_data(&mut header, "escape/file", &b"x"[..])
+            .unwrap();
+        let bytes = builder.into_inner().unwrap().finish().unwrap();
+        assert!(extract_tar_gz_reader(bytes.as_slice(), destination.path()).is_err());
+        assert!(!outside.path().join("file").exists());
+    }
+
+    #[test]
+    fn rejects_oversized_compressed_file_before_extraction() {
+        let staging = tempdir().unwrap();
+        let archive = staging.path().join("oversized.tgz");
+        File::create(&archive)
+            .unwrap()
+            .set_len(MAX_SNAPSHOT_BYTES as u64 + 1)
+            .unwrap();
+        let destination = staging.path().join("extracted");
+        let error = extract_tar_gz_file(&archive, &destination).unwrap_err();
+        assert!(error.to_string().contains("compressed archive exceeds"));
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn rejects_truncation_and_corruption_even_after_the_tar_end_marker() {
+        let source = tempdir().unwrap();
+        fs::write(source.path().join("main.tf"), b"resource {}").unwrap();
+        let staging = tempdir().unwrap();
+        let archive = staging.path().join("snapshot.tgz");
+        pack_tar_gz_file(source.path(), &archive).unwrap();
+        let bytes = fs::read(&archive).unwrap();
+        let trailer = bytes.len() - 8;
+        let mut bad_crc = bytes.clone();
+        bad_crc[trailer] ^= 1;
+        for invalid in [
+            &b"not a gzip archive"[..],
+            &bytes[..bytes.len() / 2],
+            &bytes[..trailer],
+            &bad_crc,
+        ] {
+            fs::write(&archive, invalid).unwrap();
+            let destination = tempdir().unwrap();
+            assert!(extract_tar_gz_file(&archive, destination.path()).is_err());
         }
     }
 
     #[test]
-    fn rejects_truncated_or_non_gzip_archives() {
-        let destination = tempdir().unwrap();
-        assert!(extract_tar_gz(b"not a gzip archive", destination.path()).is_err());
-
-        let mut bytes = Vec::new();
-        {
-            let encoder = GzEncoder::new(&mut bytes, Compression::default());
-            let mut builder = Builder::new(encoder);
-            let mut header = normalized_header(EntryType::Regular, 4, 0o600);
+    fn accepts_padded_tar_records_but_bounds_the_gzip_trailer_read() {
+        let padded = |bytes: usize| {
+            let mut builder = Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+            let mut header = normalized_header(EntryType::Regular, 1, 0o600);
             builder
-                .append_data(&mut header, "truncated", &b"xxxx"[..])
+                .append_data(&mut header, "main.tf", &b"x"[..])
                 .unwrap();
-            builder.into_inner().unwrap().finish().unwrap();
-        }
-        bytes.truncate(bytes.len() / 2);
-        assert!(extract_tar_gz(&bytes, destination.path()).is_err());
+            let mut gzip = builder.into_inner().unwrap();
+            gzip.write_all(&vec![0; bytes]).unwrap();
+            gzip.finish().unwrap()
+        };
+        let destination = tempdir().unwrap();
+        let archive = padded(64 * 1024 - 2048);
+        extract_tar_gz_reader(archive.as_slice(), destination.path()).unwrap();
+        assert_eq!(fs::read(destination.path().join("main.tf")).unwrap(), b"x");
+        let destination = tempdir().unwrap();
+        let oversized = padded(MAX_TAR_PADDING_BYTES as usize);
+        let error = extract_tar_gz_reader(oversized.as_slice(), destination.path()).unwrap_err();
+        assert!(error.to_string().contains("tar padding exceeds"));
     }
 
     #[test]
     fn rejects_archives_with_too_many_entries() {
-        let mut bytes = Vec::new();
-        {
-            let encoder = GzEncoder::new(&mut bytes, Compression::default());
-            let mut builder = Builder::new(encoder);
-            for index in 0..=MAX_ARCHIVE_ENTRIES {
-                let mut header = normalized_header(EntryType::Regular, 0, 0o600);
-                builder
-                    .append_data(&mut header, format!("entry-{index}"), io::empty())
-                    .unwrap();
-            }
-            builder.into_inner().unwrap().finish().unwrap();
+        // Root markers count toward the same limit without creating and
+        // syncing 100,000 files on the developer's filesystem.
+        let mut builder = Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        let mut root = normalized_header(EntryType::Directory, 0, 0o700);
+        root.set_path(".").unwrap();
+        root.set_cksum();
+        for _ in 0..=MAX_ARCHIVE_ENTRIES {
+            builder.append(&root, io::empty()).unwrap();
         }
+        let bytes = builder.into_inner().unwrap().finish().unwrap();
         let destination = tempdir().unwrap();
-        assert!(extract_tar_gz(&bytes, destination.path()).is_err());
-    }
-
-    #[test]
-    fn file_apis_stream_and_keep_private_modes() {
-        let source = tempdir().unwrap();
-        fs::write(source.path().join("file"), b"snapshot").unwrap();
-        let archive_dir = tempdir().unwrap();
-        let archive = archive_dir.path().join("snapshot.tgz");
-        pack_tar_gz_file(source.path(), &archive).unwrap();
-        #[cfg(unix)]
-        assert_eq!(
-            fs::metadata(&archive).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        let destination = tempdir().unwrap();
-        extract_tar_gz_file(&archive, destination.path()).unwrap();
-        assert_eq!(
-            fs::read(destination.path().join("file")).unwrap(),
-            b"snapshot"
+        let error = extract_tar_gz_reader(bytes.as_slice(), destination.path()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("more than {MAX_ARCHIVE_ENTRIES} entries"))
         );
     }
 }

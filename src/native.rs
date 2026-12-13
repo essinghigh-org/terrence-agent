@@ -221,14 +221,7 @@ pub fn trust_certificates() -> Result<Vec<reqwest::Certificate>> {
         return Ok(Vec::new());
     };
     let bytes = bounded(&pin.path, 1024 * 1024)?;
-    if bytes.windows(11).any(|w| w == b"PRIVATE KEY") {
-        bail!("native trust bundle must contain public certificates only");
-    }
-    let certificates = reqwest::Certificate::from_pem_bundle(&bytes)?;
-    if certificates.is_empty() {
-        bail!("native trust bundle contains no certificates");
-    }
-    Ok(certificates)
+    crate::config::public_certificates(&bytes).context("load native trust bundle")
 }
 fn runtime_identity(runtime: &Runtime) -> Result<String> {
     let mut m = BTreeMap::new();
@@ -892,58 +885,76 @@ async fn read_control<R: tokio::io::AsyncRead + Unpin>(reader: R) -> Result<Vec<
 mod tests {
     use super::*;
 
-    fn manifest(entries: Vec<SourceEntry>) -> Manifest {
-        Manifest {
-            schema_version: 2,
-            execution_id: "job:1:plan".to_owned(),
-            run_id: "run".to_owned(),
-            workspace_id: "ws".to_owned(),
-            evaluation_id: "eval".to_owned(),
-            policy_fingerprint: String::new(),
-            receipt_key: String::new(),
-            owner_sha256: String::new(),
-            runtime_sha256: String::new(),
-            source_sha256: String::new(),
-            sources: vec![entries],
-            input_state: None,
-            run_context: Value::Null,
-            saved_plan: None,
-            plan_receipt: None,
-            overrides: vec![],
-        }
+    fn manifest() -> Manifest {
+        // Fixed digests for the file and the two newline-delimited Go source records.
+        serde_json::from_value(json!({
+            "schemaVersion": 2, "executionId": "job:1:plan", "runId": "run",
+            "workspaceId": "ws", "evaluationId": "eval", "policyFingerprint": "",
+            "receiptKey": "", "ownerSha256": "", "runtimeSha256": "", "runContext": {},
+            "sourceSha256": "3018d72c0d270672585e51bc128e2b0b0aa020f025aa106979d4b6a31778dff1",
+            "sources": [[
+                {"path": ".", "kind": "directory"},
+                {"path": "proof.policy.hcl", "kind": "file", "data": "cG9saWN5",
+                 "sha256": "823412d1eacb67956220e532959f0104603057c88704863ca38e7cd188fda812"}
+            ]]
+        }))
+        .unwrap()
     }
 
     #[test]
-    fn source_transport_rejects_traversal_links_and_changed_content() {
+    fn installs_verified_sources_and_rejects_changes_to_bytes_or_inventory() {
+        let temp = tempfile::tempdir().unwrap();
+        let private = PrivateDirectory::new(temp.path()).unwrap();
+        let roots = install_sources(&manifest(), private.path()).unwrap();
+        assert_eq!(
+            fs::read(roots[0].join("proof.policy.hcl")).unwrap(),
+            b"policy"
+        );
+
+        let mut changed = manifest();
+        changed.sources[0][1].data = Some(BASE64.encode(b"changed"));
+        let private = PrivateDirectory::new(temp.path()).unwrap();
+        let error = install_sources(&changed, private.path()).unwrap_err();
+        assert!(error.to_string().contains("content changed"));
+
+        let mut renamed = manifest();
+        renamed.sources[0][1].path = "other.policy.hcl".to_owned();
+        let private = PrivateDirectory::new(temp.path()).unwrap();
+        let error = install_sources(&renamed, private.path()).unwrap_err();
+        assert!(error.to_string().contains("snapshot changed"));
+    }
+
+    #[test]
+    fn rejects_unsafe_paths_and_links_before_writing_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("escape.policy.hcl");
         for path in [
             "../escape.policy.hcl",
-            "/escape.policy.hcl",
+            outside.to_str().unwrap(),
             "a/../../escape.policy.hcl",
-            "a\\escape.policy.hcl",
-            ".",
+            r"a\escape.policy.hcl",
         ] {
-            let temp = tempfile::tempdir().unwrap();
-            let value = manifest(vec![SourceEntry {
-                path: path.to_owned(),
-                kind: "file".to_owned(),
-                data: Some(BASE64.encode(b"policy")),
-                sha256: Some(digest(b"policy")),
-            }]);
+            let private = PrivateDirectory::new(temp.path()).unwrap();
+            let mut value = manifest();
+            value.sources[0][1].path = path.to_owned();
+            let error = install_sources(&value, private.path()).unwrap_err();
             assert!(
-                install_sources(&value, temp.path()).is_err(),
-                "accepted {path}"
+                error.to_string().contains("path is unsafe"),
+                "{path}: {error}"
             );
-            assert!(!temp.path().join("escape.policy.hcl").exists());
+            assert!(!private.path().join("escape.policy.hcl").exists());
+            assert!(!outside.exists());
         }
-        for kind in ["symlink", "hardlink", "file"] {
-            let temp = tempfile::tempdir().unwrap();
-            let value = manifest(vec![SourceEntry {
-                path: "proof.policy.hcl".to_owned(),
-                kind: kind.to_owned(),
-                data: Some(BASE64.encode(b"changed")),
-                sha256: Some(digest(b"original")),
-            }]);
-            assert!(install_sources(&value, temp.path()).is_err());
+        for kind in ["symlink", "hardlink"] {
+            let private = PrivateDirectory::new(temp.path()).unwrap();
+            let mut value = manifest();
+            value.sources[0][1].kind = kind.to_owned();
+            let error = install_sources(&value, private.path()).unwrap_err();
+            assert!(
+                error.to_string().contains("kind is invalid"),
+                "{kind}: {error}"
+            );
+            assert!(!private.path().join("p0/proof.policy.hcl").exists());
         }
     }
 

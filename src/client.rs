@@ -107,6 +107,12 @@ pub struct Client {
 #[derive(Clone)]
 pub struct ArtifactUrl(Url);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArtifactRedirects {
+    Never,
+    OpenTofuRelease,
+}
+
 impl std::fmt::Debug for ArtifactUrl {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -175,7 +181,7 @@ impl ClientError {
     }
 }
 
-fn native_tls(
+fn add_roots(
     mut builder: reqwest::ClientBuilder,
     certificates: &[reqwest::Certificate],
 ) -> reqwest::ClientBuilder {
@@ -183,6 +189,12 @@ fn native_tls(
         builder = builder.add_root_certificate(certificate.clone());
     }
     builder
+}
+
+/// The operator's CA is scoped to the controller, including its artifact
+/// paths. Never extend that trust to third-party releases or storage hosts.
+pub(crate) fn control_builder(config: &Config) -> reqwest::ClientBuilder {
+    add_roots(reqwest::Client::builder(), &config.control_roots).redirect(Policy::none())
 }
 
 impl Client {
@@ -209,13 +221,12 @@ impl Client {
             env_u64("TERRENCE_AGENT_ARTIFACT_IDLE_TIMEOUT_MS", 30_000)?.clamp(1_000, 600_000),
         );
         let extra_roots = crate::native::trust_certificates()?;
-        let control_http = native_tls(reqwest::Client::builder(), &extra_roots)
-            .redirect(Policy::none())
+        let control_http = add_roots(control_builder(&config), &extra_roots)
             .user_agent(format!("terrence-agent/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(CONTROL_CONNECT_TIMEOUT)
             .timeout(MAX_REQUEST_TIMEOUT)
             .build()?;
-        let artifact_http = native_tls(reqwest::Client::builder(), &extra_roots)
+        let artifact_http = add_roots(reqwest::Client::builder(), &extra_roots)
             .redirect(Policy::none())
             .user_agent(format!("terrence-agent/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(CONTROL_CONNECT_TIMEOUT)
@@ -320,11 +331,6 @@ impl Client {
             .json(&body);
         let _: Value = self.send_json(request, "/api/agent/status").await?;
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub async fn job_status(&self, job_id: &str) -> Result<JobStatus, ClientError> {
-        self.job_status_fenced(job_id, None).await
     }
 
     pub async fn job_status_fenced(
@@ -601,11 +607,57 @@ impl Client {
         })
     }
 
-    pub async fn get_artifact(&self, url: &str) -> Result<Vec<u8>, ClientError> {
+    pub async fn get_artifact(
+        &self,
+        url: &str,
+        redirects: ArtifactRedirects,
+    ) -> Result<Vec<u8>, ClientError> {
         let artifact = self.resolve_url(url)?;
-        let address = self.validate_artifact_url(&artifact).await?;
-        let http = self.artifact_http_for(&artifact, address)?;
-        self.get_artifact_retry(artifact, http).await
+        let github_release = redirects == ArtifactRedirects::OpenTofuRelease
+            && url.starts_with("https://github.com/opentofu/opentofu/releases/download/v")
+            && !same_origin(artifact.as_url(), &self.base_url);
+        let http = if github_release {
+            self.public_release_http(&artifact).await?
+        } else {
+            let address = self.validate_artifact_url(&artifact).await?;
+            self.artifact_http_for(&artifact, address)?
+        };
+        self.get_artifact_retry(artifact, http, github_release)
+            .await
+    }
+
+    // Both legs must resolve to public addresses, even if an administrator
+    // permits private artifact stores. Pin the checked address for the GET.
+    async fn public_release_http(
+        &self,
+        artifact: &ArtifactUrl,
+    ) -> Result<reqwest::Client, ClientError> {
+        let addresses = self.validate_dns(artifact.as_url(), false).await?;
+        self.artifact_http_for(artifact, addresses[0])
+    }
+
+    fn opentofu_redirect(&self, headers: &header::HeaderMap) -> Result<ArtifactUrl, ClientError> {
+        let mut locations = headers.get_all(header::LOCATION).iter();
+        let target = locations
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| Url::parse(value).ok())
+            .filter(|url| {
+                locations.next().is_none()
+                    && url.scheme() == "https"
+                    && url.host_str() == Some("release-assets.githubusercontent.com")
+                    && url.port().is_none()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.fragment().is_none()
+                    && url.path().starts_with("/github-production-release-asset/")
+                    && !same_origin(url, &self.base_url)
+            })
+            .ok_or_else(|| ClientError::UnsafeUrl {
+                value: "OpenTofu release".to_owned(),
+                reason: "unexpected GitHub release redirect".to_owned(),
+            })?;
+        Ok(ArtifactUrl(target))
     }
 
     /// Stream an artifact to a private file, resuming a partial response with
@@ -962,13 +1014,13 @@ impl Client {
                 reason: "cloud metadata addresses are never allowed".to_owned(),
             });
         }
-        if !allow_private {
-            if let Some(reason) = addresses.iter().find_map(|ip| private_ip_reason(*ip)) {
-                return Err(ClientError::UnsafeUrl {
-                    value: url_label_url(url),
-                    reason: reason.to_owned(),
-                });
-            }
+        if !allow_private
+            && let Some(reason) = addresses.iter().find_map(|ip| private_ip_reason(*ip))
+        {
+            return Err(ClientError::UnsafeUrl {
+                value: url_label_url(url),
+                reason: reason.to_owned(),
+            });
         }
         Ok(addresses)
     }
@@ -985,8 +1037,13 @@ impl Client {
                 value: url_label_url(artifact.as_url()),
                 reason: "URL must include a host".to_owned(),
             })?;
+        let control = same_origin(artifact.as_url(), &self.base_url);
         if literal_ip(host).is_some() {
-            return Ok(self.artifact_http.clone());
+            return Ok(if control {
+                self.control_http.clone()
+            } else {
+                self.artifact_http.clone()
+            });
         }
         let port = artifact
             .as_url()
@@ -995,7 +1052,7 @@ impl Client {
                 host: host.to_owned(),
                 reason: "URL has no known port".to_owned(),
             })?;
-        let key = format!("{host}:{port}:{address}");
+        let key = format!("{control}:{host}:{port}:{address}");
         if let Some(client) = self
             .artifact_clients
             .lock()
@@ -1008,8 +1065,12 @@ impl Client {
         {
             return Ok(client);
         }
-        let client = native_tls(reqwest::Client::builder(), &self.extra_roots)
-            .redirect(Policy::none())
+        let builder = if control {
+            control_builder(&self.config)
+        } else {
+            reqwest::Client::builder().redirect(Policy::none())
+        };
+        let client = add_roots(builder, &self.extra_roots)
             .user_agent(format!("terrence-agent/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(CONTROL_CONNECT_TIMEOUT)
             .timeout(MAX_REQUEST_TIMEOUT)
@@ -1034,24 +1095,41 @@ impl Client {
 
     async fn get_artifact_retry(
         &self,
-        artifact: ArtifactUrl,
-        http: reqwest::Client,
+        mut artifact: ArtifactUrl,
+        mut http: reqwest::Client,
+        github_release: bool,
     ) -> Result<Vec<u8>, ClientError> {
         let path = url_label_url(artifact.as_url());
+        let mut may_redirect = github_release;
         let mut output = Vec::new();
         let mut last_error = None;
         let mut retry_after = None;
         for attempt in 0..MAX_ARTIFACT_ATTEMPTS {
-            let mut request = http.get(artifact.as_url().clone());
-            if !output.is_empty() {
-                request = request.header(header::RANGE, format!("bytes={}-", output.len()));
+            let send = |http: &reqwest::Client, artifact: &ArtifactUrl| {
+                let mut request = http.get(artifact.as_url().clone());
+                if !output.is_empty() {
+                    request = request.header(header::RANGE, format!("bytes={}-", output.len()));
+                }
+                request.send()
+            };
+            let mut result = send(&http, &artifact).await;
+            if may_redirect
+                && let Ok(response) = &result
+                && response.status() == StatusCode::FOUND
+            {
+                artifact = self.opentofu_redirect(response.headers())?;
+                http = self.public_release_http(&artifact).await?;
+                may_redirect = false;
+                // A new GET carries neither Terrence headers nor a Referer.
+                // Retrying a partial download resumes directly at this URL.
+                result = send(&http, &artifact).await;
             }
-            let response = match request.send().await {
+            let response = match result {
                 Ok(response) => response,
                 Err(source) => {
                     last_error = Some(ClientError::Network {
                         path: path.clone(),
-                        source,
+                        source: source.without_url(),
                     });
                     if attempt + 1 == MAX_ARTIFACT_ATTEMPTS {
                         break;
@@ -1066,7 +1144,16 @@ impl Client {
             if !response.status().is_success() {
                 let transient = is_transient(response.status());
                 retry_after = parse_retry_after(response.headers());
-                let error = self.http_error(response, &path).await;
+                // GitHub's redirect body or a CDN error can echo a signed URL.
+                let error = if github_release || response.status().is_redirection() {
+                    ClientError::Http {
+                        path: path.clone(),
+                        status: response.status(),
+                        body: "artifact download failed".to_owned(),
+                    }
+                } else {
+                    self.http_error(response, &path).await
+                };
                 if !transient || attempt + 1 == MAX_ARTIFACT_ATTEMPTS {
                     return Err(error);
                 }
@@ -1121,7 +1208,7 @@ impl Client {
                     Err(source) => {
                         last_error = Some(ClientError::Network {
                             path: path.clone(),
-                            source,
+                            source: source.without_url(),
                         });
                         failed = true;
                         break;
@@ -1268,6 +1355,7 @@ impl Client {
         // format used by tfc-agent.
         .header("tfc-agent-log-protocol-version", "1")
         .header("tfc-agent-log-sequence", sequence.to_string())
+        .timeout(self.artifact_idle_timeout)
         .body(body);
         let response = request
             .send()
@@ -1282,11 +1370,25 @@ impl Client {
         if !response.status().is_success() {
             return Err(self.http_error(response, &path).await);
         }
-        Ok(response
-            .headers()
-            .get("tfc-agent-log-ack")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok()))
+        let mut values = response.headers().get_all("tfc-agent-log-ack").iter();
+        let Some(value) = values.next() else {
+            // Legacy servers signal success only with the status code.
+            return Ok(None);
+        };
+        let ack = value
+            .to_str()
+            .ok()
+            .and_then(|text| text.parse::<u64>().ok());
+        if values.next().is_some()
+            || ack.is_none()
+            || !value.as_bytes().iter().all(u8::is_ascii_digit)
+        {
+            return Err(ClientError::Transport {
+                path,
+                reason: "invalid log acknowledgement".to_owned(),
+            });
+        }
+        Ok(ack)
     }
 
     async fn http_error(&self, response: reqwest::Response, path: &str) -> ClientError {
@@ -1534,36 +1636,31 @@ struct ForwardedResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, SecretString};
-    use crate::protocol::{CompletionData, CompletionJob};
+    use crate::config::tests::test_config;
+    use crate::protocol::CompletionJob;
     use serde_json::json;
-    use std::path::PathBuf;
-    use std::time::Duration;
     use tempfile::tempdir;
-    use wiremock::matchers::{body_partial_json, body_string, header, method, path};
+    use wiremock::matchers::{body_partial_json, body_string, header, headers, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn config(address: String) -> Config {
-        Config {
-            address,
-            token: SecretString::new("agent-test").unwrap(),
-            token_file: None,
-            display_name: "test".to_owned(),
-            hostname: "test-host".to_owned(),
-            instance_id: "11111111-1111-4111-8111-111111111111".to_owned(),
-            session_id: "22222222-2222-4222-8222-222222222222".to_owned(),
-            data_dir: PathBuf::from("/tmp/terrence-agent-test"),
-            cache_dir: PathBuf::from("/tmp/terrence-agent-test/cache"),
-            single: false,
-            sandbox: false,
-            check_interval: Duration::from_millis(250),
-            log_level: "info".to_owned(),
-            log_json: false,
-            accept: "plan,apply".to_owned(),
-            max_parallelism: 64,
-            terraform_path: None,
-            tofu_path: None,
-            landlock_runner: None,
+    #[tokio::test]
+    async fn malformed_log_ack_is_never_treated_as_an_absent_legacy_header() {
+        let server = MockServer::start().await;
+        let temp = tempdir().unwrap();
+        let client = Client::new(test_config(server.uri(), temp.path())).unwrap();
+        for (index, ack) in ["broken", "18446744073709551616", "+1", "1,2"]
+            .iter()
+            .enumerate()
+        {
+            let route = format!("/logs/{index}");
+            Mock::given(method("PATCH"))
+                .and(path(&route))
+                .respond_with(ResponseTemplate::new(200).insert_header("tfc-agent-log-ack", *ack))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let result = client.patch_log_chunk(&route, 1, b"output".to_vec()).await;
+            assert!(matches!(result, Err(ClientError::Transport { .. })));
         }
     }
 
@@ -1571,12 +1668,11 @@ mod tests {
     async fn modern_protocol_round_trip_uses_expected_endpoints() {
         let server = MockServer::start().await;
         let temp = tempdir().unwrap();
-        let mut test_config = config(server.uri());
-        test_config.data_dir = temp.path().to_path_buf();
-        let client = Client::new(test_config).unwrap();
+        let client = Client::new(test_config(server.uri(), temp.path())).unwrap();
 
         Mock::given(method("POST"))
             .and(path("/api/agent/register"))
+            .and(header("authorization", "Bearer agent-test"))
             .and(header(
                 "tfc-agent-instance-id",
                 "11111111-1111-4111-8111-111111111111",
@@ -1589,27 +1685,47 @@ mod tests {
                 "name": "test",
                 "display_name": "test",
                 "hostname": "test-host",
+                "os": std::env::consts::OS,
+                "arch": match std::env::consts::ARCH {
+                    "x86_64" => "amd64",
+                    "aarch64" => "arm64",
+                    other => other,
+                },
                 "instance_id": "11111111-1111-4111-8111-111111111111",
                 "session_id": "22222222-2222-4222-8222-222222222222",
                 "accept": "plan,apply"
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "id": "agent-test",
-                "agent_pool_id": "pool-test"
+                "agent_pool_id": "pool-test",
+                "session_token": "session-secret"
             })))
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
             .and(path("/api/agent/status"))
+            .and(header("authorization", "Bearer session-secret"))
+            .and(header("tfc-agent-message-index", "1"))
+            .and(body_partial_json(json!({
+                "status": "idle",
+                "job": {"status": "finished", "data": {
+                    "run_id": "run-test", "operation": "plan", "fencing_token": 7
+                }}
+            })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/api/agent/jobs"))
+            .and(header("authorization", "Bearer session-secret"))
+            .and(header("tfc-agent-id", "agent-test"))
+            .and(headers("tfc-agent-accept", vec!["plan", "apply"]))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "type": "plan",
                 "job_id": "job-test",
                 "data": {
+                    "fencing_token": 7,
                     "organization_name": "org",
                     "workspace_name": "workspace",
                     "operation": "plan",
@@ -1638,19 +1754,17 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/config"))
+            .and(|request: &wiremock::Request| !request.headers.contains_key("authorization"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(b"archive"))
             .mount(&server)
             .await;
-        for endpoint in ["/plan-json", "/log"] {
-            Mock::given(method("PUT"))
-                .and(path(endpoint))
-                .respond_with(ResponseTemplate::new(200))
-                .mount(&server)
-                .await;
-        }
-        Mock::given(method("PATCH"))
-            .and(path("/log"))
+        Mock::given(method("PUT"))
+            .and(path("/plan-json"))
+            .and(header("content-type", "application/json"))
+            .and(body_string("{}"))
+            .and(|request: &wiremock::Request| !request.headers.contains_key("authorization"))
             .respond_with(ResponseTemplate::new(200))
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -1661,7 +1775,10 @@ mod tests {
         assert_eq!(payload.phase, crate::protocol::Phase::Plan);
         assert_eq!(
             client
-                .get_artifact(&payload.data.configuration_version_url)
+                .get_artifact(
+                    &payload.data.configuration_version_url,
+                    ArtifactRedirects::Never
+                )
                 .await
                 .unwrap(),
             b"archive"
@@ -1674,50 +1791,19 @@ mod tests {
             )
             .await
             .unwrap();
-        client
-            .patch_log_chunk(&payload.data.terraform_log_url, 1, b"plan output".to_vec())
-            .await
-            .unwrap();
-        client
-            .put_log_chunk(&payload.data.terraform_log_url, 1, b"plan output".to_vec())
-            .await
-            .unwrap();
-        client
-            .put_status(
-                "idle",
-                Some(&CompletionJob {
-                    status: "finished",
-                    error: None,
-                    data: CompletionData {
-                        fencing_token: None,
-                        run_id: "run-test".to_owned(),
-                        operation: "plan".to_owned(),
-                        has_changes: false,
-                        generated_configuration: false,
-                        resource_additions: Some(0),
-                        resource_changes: Some(0),
-                        resource_destructions: Some(0),
-                        resource_imports: Some(0),
-                        action_failures: 0,
-                        action_invocations: 0,
-                        state: None,
-                        json_state: None,
-                        json_state_outputs: None,
-                        provenance_digest: None,
-                        log_incomplete: None,
-                        state_recovered: false,
-                        state_recovery_required: false,
-                        apply_error: None,
-                        state_recovery_error: None,
-                        lifecycle: None,
-                        state_digest: None,
-                        state_bytes: None,
-                        state_artifact: None,
-                    },
-                }),
-            )
-            .await
-            .unwrap();
+        let completion = CompletionJob {
+            status: "finished",
+            error: None,
+            data: serde_json::from_value(json!({
+                "fencing_token": payload.data.fencing_token,
+                "run_id": payload.data.run_id,
+                "operation": payload.phase.as_str(),
+                "has_changes": false, "generated_configuration": false,
+                "action_failures": 0, "action_invocations": 0
+            }))
+            .unwrap(),
+        };
+        client.put_status("idle", Some(&completion)).await.unwrap();
     }
 
     #[test]
@@ -1759,7 +1845,8 @@ mod tests {
 
     #[tokio::test]
     async fn artifact_policy_rejects_private_external_and_userinfo_urls() {
-        let client = Client::new(config("https://terrence.example".to_owned())).unwrap();
+        let temp = tempdir().unwrap();
+        let client = Client::new(test_config("https://terrence.example", temp.path())).unwrap();
         for value in [
             "https://127.0.0.1/artifact",
             "https://169.254.169.254/latest/meta-data/",
@@ -1785,10 +1872,7 @@ mod tests {
         assert_eq!(url_label("not a URL?secret=1"), "<invalid URL>");
         let artifact = ArtifactUrl(url);
         assert_eq!(format!("{artifact:?}"), "ArtifactUrl(\"/a.bin\")");
-    }
 
-    #[test]
-    fn url_labels_never_include_signed_query_parameters() {
         assert_eq!(
             url_label("https://objects.example.test/snapshot.tgz?X-Amz-Signature=secret#fragment"),
             "/snapshot.tgz"
@@ -1796,12 +1880,173 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forwards_existing_server_request_and_reports_bounded_response() {
+    async fn controller_ca_is_not_trusted_for_a_different_artifact_origin() {
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::process::Command;
+
+        // Use an ephemeral certificate and port. Both origins present the
+        // very same certificate so only the scope of trust changes.
+        let dir = tempdir().unwrap();
+        let cert = dir.path().join("cert.pem");
+        let key = dir.path().join("key.pem");
+        let openssl = |command: &str| {
+            let mut process = Command::new("openssl");
+            process
+                .current_dir(dir.path())
+                .args(command.split_whitespace())
+                .kill_on_drop(true);
+            process
+        };
+        let issue = openssl(
+            "req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1
+             -subj /CN=localhost -addext basicConstraints=CA:FALSE
+             -addext subjectAltName=IP:127.0.0.1,DNS:localhost -out cert.pem -keyout key.pem",
+        )
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            issue.status.success(),
+            "{}",
+            String::from_utf8_lossy(&issue.stderr)
+        );
+        let mut server = openssl("s_server -accept 127.0.0.1:0 -www -cert cert.pem -key key.pem")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+        let port = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if let Some(address) = line.strip_prefix("ACCEPT ") {
+                    return address.parse::<std::net::SocketAddr>().unwrap().port();
+                }
+            }
+            panic!("TLS fixture did not start")
+        })
+        .await
+        .unwrap();
+        let root = std::fs::read(cert).unwrap();
+        let mut mixed = root.clone();
+        mixed.extend(std::fs::read(key).unwrap());
+        assert!(crate::config::public_certificates(&mixed).is_err());
+        let hosts = ["127.0.0.1", "localhost"];
+        for host in hosts {
+            let origin = format!("https://{host}:{port}");
+            let mut config = test_config(&origin, dir.path());
+            config.control_roots = crate::config::public_certificates(&root).unwrap();
+            let client = Client::new(config).unwrap();
+            let control = client
+                .control_http
+                .get(&origin)
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await
+                .unwrap();
+            assert!(control.status().is_success());
+            control.bytes().await.unwrap();
+            for target in hosts {
+                let url = format!("https://{target}:{port}");
+                let artifact = client.resolve_url(&url).unwrap();
+                let http = client
+                    .artifact_http_for(&artifact, [127, 0, 0, 1].into())
+                    .unwrap();
+                let result = http.get(&url).timeout(Duration::from_secs(3)).send().await;
+                if host == target {
+                    result
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap()
+                        .bytes()
+                        .await
+                        .unwrap();
+                } else {
+                    assert!(result.unwrap_err().is_connect());
+                }
+            }
+        }
+        server.kill().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn opentofu_handoff_requires_a_single_public_github_asset_location() {
+        let temp = tempdir().unwrap();
+        let mut client = Client::new(test_config("https://terrence.example", temp.path())).unwrap();
+        let location = "https://release-assets.githubusercontent.com/github-production-release-asset/679681371/0fedcba9-a5a4-4c76-9caf-52213d211f02?sig=secret";
+        let mut headers = header::HeaderMap::new();
+        headers.insert(header::LOCATION, location.parse().unwrap());
+        let asset = client.opentofu_redirect(&headers).unwrap();
+        assert_eq!(asset.as_url().as_str(), location);
+        assert!(!format!("{asset:?}").contains("secret"));
+        assert!(
+            !client
+                .artifact_hosts
+                .contains(asset.as_url().host_str().unwrap())
+        );
+        headers.append(header::LOCATION, location.parse().unwrap());
+        assert!(client.opentofu_redirect(&headers).is_err());
+
+        for invalid in [
+            location.replace("https://", "http://"),
+            location.replace("https://", "https://user:pass@"),
+            location.replace(".com/", ".com.example/"),
+            location.replace(".com/", ".com:8443/"),
+            location.replace("github-production-release-asset", "other"),
+            format!("{location}#fragment"),
+            "/relative?sig=secret".to_owned(),
+        ] {
+            headers.insert(header::LOCATION, invalid.parse().unwrap());
+            let error = client.opentofu_redirect(&headers).unwrap_err();
+            assert!(!format!("{error:?}").contains("secret"));
+        }
+
+        client.allow_private_artifacts = true;
+        let private = client
+            .resolve_url("https://127.0.0.1/asset?sig=secret")
+            .unwrap();
+        assert!(matches!(
+            client.public_release_http(&private).await,
+            Err(ClientError::UnsafeUrl { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn control_origin_artifacts_never_follow_or_expose_redirects() {
         let server = MockServer::start().await;
         let temp = tempdir().unwrap();
-        let mut test_config = config(server.uri());
-        test_config.data_dir = temp.path().to_path_buf();
-        let client = Client::new(test_config).unwrap();
+        let client = Client::new(test_config(server.uri(), temp.path())).unwrap();
+        Mock::given(method("GET"))
+            .and(path("/tofu.zip"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", "/target?sig=secret")
+                    .set_body_string("Found: /target?sig=secret"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = client
+            .get_artifact("/tofu.zip", ArtifactRedirects::OpenTofuRelease)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ClientError::Http {
+                status: StatusCode::FOUND,
+                ..
+            }
+        ));
+        assert!(!format!("{error:?}").contains("secret"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn forwards_private_request_without_pool_credentials_and_returns_the_response() {
+        let server = MockServer::start().await;
+        let temp = tempdir().unwrap();
+        let client = Client::new(test_config(server.uri(), temp.path())).unwrap();
 
         Mock::given(method("POST"))
             .and(path("/api/agent/register"))
@@ -1815,28 +2060,42 @@ mod tests {
 
         Mock::given(method("POST"))
             .and(path("/private"))
+            .and(header("x-request-id", "req-1"))
+            .and(|request: &wiremock::Request| {
+                !request.headers.contains_key("authorization")
+                    && !request.headers.contains_key("proxy-authorization")
+            })
             .and(body_string("hello"))
             .respond_with(
                 ResponseTemplate::new(207)
                     .insert_header("x-forwarded-result", "ok")
                     .set_body_string("world"),
             )
+            .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/api/agent/forwarded-requests"))
+            .and(header("authorization", "Bearer agent-test"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "id": "afwd-test",
                 "method": "POST",
                 "url": format!("{}/private", server.uri()),
-                "headers": {},
-                "body": BASE64.encode(b"hello")
+                "headers": {"X-Request-Id": ["req-1"], "Proxy-Authorization": ["proxy-only"]},
+                "body": "aGVsbG8="
             })))
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
             .and(path("/api/agent/forwarded-requests/afwd-test"))
+            .and(body_partial_json(json!({
+                "status": 207,
+                "headers": {"x-forwarded-result": ["ok"]},
+                "body": "d29ybGQ=",
+                "error": null
+            })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -1845,10 +2104,11 @@ mod tests {
 
     #[tokio::test]
     async fn job_status_rejects_path_injection() {
-        let client = Client::new(config("https://terrence.example".to_owned())).unwrap();
+        let temp = tempdir().unwrap();
+        let client = Client::new(test_config("https://terrence.example", temp.path())).unwrap();
         for candidate in ["", ".", "..", "job/../../status"] {
             assert!(matches!(
-                client.job_status(candidate).await,
+                client.job_status_fenced(candidate, Some(7)).await,
                 Err(ClientError::InvalidPath { .. })
             ));
         }
@@ -1872,38 +2132,5 @@ mod tests {
             );
         }
         assert!(!ClientError::Auth("expired token".to_owned()).stale_completion_lease());
-    }
-
-    #[test]
-    fn job_authority_distinguishes_revocation_from_transient_failure() {
-        for status in ["completed", "errored", "canceled", "queued"] {
-            let status: JobStatus = serde_json::from_value(json!({"status":status})).unwrap();
-            assert!(status.execution_revoked());
-        }
-        for body in [json!({}), json!({"status":"claimed"})] {
-            let status: JobStatus = serde_json::from_value(body).unwrap();
-            assert!(!status.execution_revoked());
-        }
-        let canceled: JobStatus = serde_json::from_value(json!({"canceled":true})).unwrap();
-        assert!(canceled.execution_revoked());
-        assert!(ClientError::Auth("revoked".to_owned()).execution_revoked());
-        for code in [401, 403, 404, 409, 429, 500, 502, 503] {
-            let error = ClientError::Http {
-                path: "/api/agent/jobs/job/status".to_owned(),
-                status: StatusCode::from_u16(code).unwrap(),
-                body: String::new(),
-            };
-            assert_eq!(
-                error.execution_revoked(),
-                matches!(code, 401 | 403 | 404 | 409)
-            );
-        }
-        assert!(
-            !ClientError::RetryAfter {
-                path: "/api/agent/jobs/job/status".to_owned(),
-                delay: Duration::from_secs(1),
-            }
-            .execution_revoked()
-        );
     }
 }

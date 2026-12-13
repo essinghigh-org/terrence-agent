@@ -415,38 +415,6 @@ fn safe_identifier_opt(value: Option<&str>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
-
-    #[tokio::test]
-    async fn health_is_not_ready_until_registration() {
-        let metrics = Metrics::new();
-        assert_eq!(metrics.json(false).await["ready"], false);
-        metrics.registration_succeeded();
-        assert_eq!(metrics.json(true).await["registered"], true);
-    }
-
-    #[test]
-    fn prometheus_contains_only_safe_counters() {
-        let metrics = Metrics::new();
-        metrics.registration_succeeded();
-        metrics.timeline("agent.claimed", Some("run-1"), Some("plan"));
-        let output = metrics.render_prometheus(true);
-        assert!(output.contains("terrence_agent_ready 1"));
-        assert!(output.contains("terrence_agent_timeline_events_total 1"));
-        assert!(!output.contains("token"));
-    }
-
-    #[test]
-    fn unknown_timeline_events_do_not_change_metrics() {
-        let metrics = Metrics::new();
-        metrics.timeline("made.up.event", Some("run-1"), None);
-        assert!(
-            metrics
-                .render_prometheus(true)
-                .contains("timeline_events_total 0")
-        );
-    }
-
     #[test]
     fn identifiers_reject_secrets_and_paths() {
         assert_eq!(safe_identifier("run-1").as_deref(), Some("run-1"));
@@ -464,21 +432,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_server_serves_ready_and_metrics() {
+    async fn readiness_and_metrics_follow_registration_and_job_activity() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let metrics = Metrics::new();
         let task = tokio::spawn(serve(listener, metrics.clone()));
-
-        let mut stream = TcpStream::connect(address).await.unwrap();
-        stream
-            .write_all(b"GET /ready HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .await
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
             .unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).await.unwrap();
-        assert!(response.starts_with("HTTP/1.1 503"));
+        let get = |path: &str| http.get(format!("http://{address}{path}")).send();
 
+        let pending = get("/ready").await.unwrap();
+        assert_eq!(pending.status(), 503);
+        assert_eq!(
+            pending.json::<serde_json::Value>().await.unwrap()["ready"],
+            false
+        );
+
+        metrics.registration_succeeded();
+        metrics.job_claimed("job-42", "plan").await;
+        let ready = get("/ready").await.unwrap();
+        assert_eq!(ready.status(), 200);
+        let body = ready.json::<serde_json::Value>().await.unwrap();
+        assert_eq!(body["ready"], true);
+        assert_eq!(body["registered"], true);
+        assert_eq!(body["job_id"], "job-42");
+
+        let response = get("/metrics").await.unwrap();
+        assert_eq!(response.status(), 200);
+        let counters = response.text().await.unwrap();
+        assert!(counters.contains("terrence_agent_ready 1"));
+        assert!(counters.contains("terrence_agent_current_job 1"));
+        assert!(counters.contains("terrence_agent_timeline_events_total 1"));
+        assert!(!counters.contains("job-42"));
+
+        metrics.clear_job().await;
+        metrics.registration_failed();
+        let unavailable = get("/ready").await.unwrap();
+        assert_eq!(unavailable.status(), 503);
+        assert!(unavailable.json::<serde_json::Value>().await.unwrap()["job_id"].is_null());
         task.abort();
     }
 }

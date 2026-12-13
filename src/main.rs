@@ -24,9 +24,8 @@ use anyhow::{Context, Result, bail};
 use client::{Client, ClientError};
 use config::{Config, request_forwarding_enabled};
 use journal::{Journal, JournalEntry, JournalState};
-use manifest::ExecutionManifest;
 use observability::Metrics;
-use protocol::{CompletionData, CompletionJob};
+use protocol::{APPLY_NOT_STARTED, CompletionData, CompletionJob};
 use runner::Runner;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
@@ -315,8 +314,7 @@ async fn poll_once(
         binary = payload.data.iac_binary.as_deref().unwrap_or("terraform"),
         "claimed agent job"
     );
-    let manifest = ExecutionManifest::from_payload(&payload)?;
-    let journal_entry = journal.start(manifest)?;
+    let journal_entry = journal.claim(&payload)?;
     if journal_entry.state != JournalState::Claimed {
         finish_journal_entry(client, runner, journal, journal_entry, metrics, false).await?;
         return Ok(PollResult::Idle);
@@ -325,7 +323,7 @@ async fn poll_once(
     if let Err(error) = client.put_status("busy", None).await {
         warn!(error = %error, "failed to report busy status");
     }
-    let outcome = runner.run(&payload).await;
+    let outcome = runner.run(&payload, journal, &journal_entry.manifest).await;
     let completion_status = outcome.completion.status;
     let retain_work_dir = outcome.completion.data.state_recovery_required;
     let journal_entry = journal.record_completion(
@@ -453,14 +451,18 @@ async fn finish_journal_entry(
         JournalState::CompletionAcked => entry,
         JournalState::CleanupDone | JournalState::RecoveryRequired => return Ok(()),
         JournalState::Claimed | JournalState::Executing => {
-            // A process restart can leave only the execution marker behind.
-            // Never replay the stale claim. A native apply retains its local
-            // directory and remains unacknowledged until state is recovered.
-            let native_apply = entry.manifest.native_policy && entry.manifest.phase == "apply";
+            // Never execute an interrupted claim again. An apply interrupted
+            // before the runner could start has no state to reconcile.
+            let requires_recovery = entry.apply_may_have_started();
+            let apply_not_started = entry.manifest.phase == "apply"
+                && !entry.manifest.native_policy
+                && !requires_recovery;
             let completion = CompletionJob {
                 status: "errored",
-                error: Some(if native_apply {
-                    "Agent restarted during native apply; infrastructure may have changed. The local execution directory is retained for state recovery; no rollback occurred.".to_owned()
+                error: Some(if requires_recovery {
+                    "Agent restarted during apply. Infrastructure may have changed. Check local state before retrying. No rollback occurred.".to_owned()
+                } else if entry.manifest.phase == "apply" {
+                    "The agent restarted before it could run the apply.".to_owned()
                 } else {
                     "agent restarted before durable completion".to_owned()
                 }),
@@ -482,10 +484,17 @@ async fn finish_journal_entry(
                     provenance_digest: None,
                     log_incomplete: None,
                     state_recovered: false,
-                    state_recovery_required: native_apply,
+                    state_recovery_required: requires_recovery,
                     apply_error: None,
                     state_recovery_error: None,
-                    lifecycle: Some("agent_restarted".to_owned()),
+                    lifecycle: Some(
+                        if apply_not_started {
+                            APPLY_NOT_STARTED
+                        } else {
+                            "agent_restarted"
+                        }
+                        .to_owned(),
+                    ),
                     state_digest: None,
                     state_bytes: None,
                     state_artifact: None,
@@ -495,7 +504,7 @@ async fn finish_journal_entry(
                 &entry,
                 &completion,
                 entry.manifest.work_dir.clone(),
-                native_apply,
+                requires_recovery,
             )?;
             acknowledge_journal_completion(client, journal, &pending, metrics).await?
         }

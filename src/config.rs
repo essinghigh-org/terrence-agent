@@ -1,7 +1,7 @@
 use std::env;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use url::Url;
 
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 /// A token that does not reveal its value through formatting or debug output.
 #[derive(Clone)]
@@ -68,6 +68,7 @@ impl WorkloadType {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub address: String,
+    pub control_roots: Vec<reqwest::Certificate>,
     pub token: SecretString,
     pub token_file: Option<PathBuf>,
     pub display_name: String,
@@ -179,6 +180,11 @@ impl Config {
 
         Ok(Self {
             address,
+            control_roots: env_value(&["TERRENCE_AGENT_CA_FILE"])
+                .map(|path| read_control_ca(Path::new(&path)))
+                .transpose()
+                .context("load TERRENCE_AGENT_CA_FILE")?
+                .unwrap_or_default(),
             token,
             token_file,
             display_name,
@@ -214,8 +220,8 @@ impl Config {
     }
 
     /// Return the IaC binaries this agent can resolve before registration.
-    /// Terraform also has the verified server-provided download fallback;
-    /// OpenTofu does not, so it is advertised only when installed locally.
+    /// Keep requiring a local OpenTofu binary for registration because older
+    /// controllers cannot supply a matching OpenTofu download.
     pub fn iac_binaries(&self) -> Vec<&'static str> {
         let mut binaries = Vec::with_capacity(2);
         if self.terraform_path.as_deref().is_none_or(is_executable) {
@@ -278,6 +284,36 @@ fn parse_accept_values(value: &str) -> Result<Vec<WorkloadType>> {
     Ok(parsed)
 }
 
+fn read_control_ca(path: &Path) -> Result<Vec<reqwest::Certificate>> {
+    const MAX_BYTES: u64 = 1024 * 1024;
+    // Follow the symlinks used by mounted config volumes. Validate the
+    // opened file, including a limit in case it grows while being read.
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = options.read(true).open(path)?;
+    if !file.metadata()?.is_file() {
+        bail!("controller CA bundle must be a regular file");
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        bail!("controller CA bundle exceeds 1 MiB");
+    }
+    public_certificates(&bytes)
+}
+
+pub(crate) fn public_certificates(bytes: &[u8]) -> Result<Vec<reqwest::Certificate>> {
+    if bytes.windows(11).any(|w| w == b"PRIVATE KEY") {
+        bail!("trust bundle must contain public certificates only");
+    }
+    let certificates = reqwest::Certificate::from_pem_bundle(bytes)?;
+    if certificates.is_empty() {
+        bail!("trust bundle contains no certificates");
+    }
+    Ok(certificates)
+}
+
 pub(crate) fn validate_address(value: &str, allow_insecure_http: bool) -> Result<Url> {
     let address = Url::parse(value).with_context(|| "TERRENCE_ADDRESS must be a valid URL")?;
     if address.username() != "" || address.password().is_some() {
@@ -289,10 +325,10 @@ pub(crate) fn validate_address(value: &str, allow_insecure_http: bool) -> Result
     if host.contains('%') {
         bail!("TERRENCE_ADDRESS host must not contain percent-encoded bytes");
     }
-    if !cfg!(test) {
-        if let Some(reason) = private_address_reason(host) {
-            bail!("TERRENCE_ADDRESS points to {reason}");
-        }
+    if !cfg!(test)
+        && let Some(reason) = private_address_reason(host)
+    {
+        bail!("TERRENCE_ADDRESS points to {reason}");
     }
     match address.scheme() {
         "https" => Ok(address),
@@ -670,9 +706,34 @@ pub fn request_forwarding_enabled() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    pub(crate) fn test_config(address: impl Into<String>, data_dir: &Path) -> Config {
+        Config {
+            address: address.into(),
+            control_roots: Vec::new(),
+            token: SecretString::new("agent-test").unwrap(),
+            token_file: None,
+            display_name: "test".to_owned(),
+            hostname: "test-host".to_owned(),
+            instance_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+            session_id: "22222222-2222-4222-8222-222222222222".to_owned(),
+            data_dir: data_dir.to_owned(),
+            cache_dir: data_dir.join("cache"),
+            single: false,
+            sandbox: false,
+            check_interval: Duration::from_millis(250),
+            log_level: "info".to_owned(),
+            log_json: false,
+            accept: "plan,apply".to_owned(),
+            max_parallelism: 64,
+            terraform_path: None,
+            tofu_path: None,
+            landlock_runner: None,
+        }
+    }
 
     // Env-var-mutating tests run against the shared process environment, so they
     // must not execute concurrently with each other.
@@ -715,24 +776,6 @@ mod tests {
             std::env::remove_var("TERRENCE_AGENT_CACHE_DIR");
             std::env::remove_var("TERRENCE_AGENT_DATA_DIR");
             std::env::remove_var("TERRENCE_AGENT_TOKEN");
-        }
-    }
-
-    #[test]
-    fn token_file_is_accepted_when_environment_token_is_absent() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let temp = tempfile::tempdir().unwrap();
-        let token_path = temp.path().join("agent-token");
-        std::fs::write(&token_path, "file-token\n").unwrap();
-        unsafe {
-            std::env::remove_var("TERRENCE_AGENT_TOKEN");
-            std::env::remove_var("TFC_AGENT_TOKEN");
-            std::env::set_var("TERRENCE_AGENT_TOKEN_FILE", &token_path);
-        }
-        let config = Config::from_env().unwrap();
-        assert_eq!(config.token.expose_secret(), "file-token");
-        unsafe {
-            std::env::remove_var("TERRENCE_AGENT_TOKEN_FILE");
         }
     }
 
@@ -821,16 +864,6 @@ mod tests {
     }
 
     #[test]
-    fn maps_supported_architectures() {
-        let arch = architecture();
-        match std::env::consts::ARCH {
-            "x86_64" => assert_eq!(arch, "amd64"),
-            "aarch64" => assert_eq!(arch, "arm64"),
-            other => assert_eq!(arch, other),
-        }
-    }
-
-    #[test]
     fn secret_debug_and_display_are_redacted() {
         let secret = SecretString::new("super-secret").unwrap();
         assert_eq!(format!("{secret}"), "[REDACTED]");
@@ -848,10 +881,7 @@ mod tests {
             std::env::set_var("TERRENCE_AGENT_TOKEN_FILE", file.path());
         }
         let config = Config::from_env().unwrap();
-        assert_eq!(
-            config.current_token().unwrap().expose_secret(),
-            "first-token"
-        );
+        assert_eq!(config.token.expose_secret(), "first-token");
 
         std::fs::write(file.path(), "rotated-token\n").unwrap();
         assert_eq!(
