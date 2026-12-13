@@ -21,14 +21,19 @@ docker run --rm \
   ghcr.io/essinghigh-org/terrence-agent:latest
 ```
 
-The agent registers both capabilities:
+The packaged image registers both capabilities.
 
 ```json
 ["terraform", "tofu"]
 ```
 
-Terrence routes jobs by the declared capability. An agent never claims a job
-for an unsupported IaC binary.
+Terrence routes jobs by the declared capability. An agent advertises OpenTofu
+when it finds a local `tofu` executable. If a job needs another version, the
+agent checks its cache and verifies the downloaded archive against the job's
+SHA-256 digest or the release checksum manifest. For official OpenTofu
+archives and manifests, the agent allows one HTTPS redirect from `github.com`
+to `release-assets.githubusercontent.com`. Custom mirrors must serve files
+directly.
 
 ## Configuration
 

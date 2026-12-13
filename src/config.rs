@@ -214,8 +214,8 @@ impl Config {
     }
 
     /// Return the IaC binaries this agent can resolve before registration.
-    /// Terraform also has the verified server-provided download fallback;
-    /// OpenTofu does not, so it is advertised only when installed locally.
+    /// Keep requiring a local OpenTofu binary for registration because older
+    /// controllers cannot supply a matching OpenTofu download.
     pub fn iac_binaries(&self) -> Vec<&'static str> {
         let mut binaries = Vec::with_capacity(2);
         if self.terraform_path.as_deref().is_none_or(is_executable) {

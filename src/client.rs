@@ -107,6 +107,12 @@ pub struct Client {
 #[derive(Clone)]
 pub struct ArtifactUrl(Url);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArtifactRedirects {
+    Never,
+    OpenTofuRelease,
+}
+
 impl std::fmt::Debug for ArtifactUrl {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -596,11 +602,57 @@ impl Client {
         })
     }
 
-    pub async fn get_artifact(&self, url: &str) -> Result<Vec<u8>, ClientError> {
+    pub async fn get_artifact(
+        &self,
+        url: &str,
+        redirects: ArtifactRedirects,
+    ) -> Result<Vec<u8>, ClientError> {
         let artifact = self.resolve_url(url)?;
-        let address = self.validate_artifact_url(&artifact).await?;
-        let http = self.artifact_http_for(&artifact, address)?;
-        self.get_artifact_retry(artifact, http).await
+        let github_release = redirects == ArtifactRedirects::OpenTofuRelease
+            && url.starts_with("https://github.com/opentofu/opentofu/releases/download/v")
+            && !same_origin(artifact.as_url(), &self.base_url);
+        let http = if github_release {
+            self.public_release_http(&artifact).await?
+        } else {
+            let address = self.validate_artifact_url(&artifact).await?;
+            self.artifact_http_for(&artifact, address)?
+        };
+        self.get_artifact_retry(artifact, http, github_release)
+            .await
+    }
+
+    // Both legs must resolve to public addresses, even if an administrator
+    // permits private artifact stores. Pin the checked address for the GET.
+    async fn public_release_http(
+        &self,
+        artifact: &ArtifactUrl,
+    ) -> Result<reqwest::Client, ClientError> {
+        let addresses = self.validate_dns(artifact.as_url(), false).await?;
+        self.artifact_http_for(artifact, addresses[0])
+    }
+
+    fn opentofu_redirect(&self, headers: &header::HeaderMap) -> Result<ArtifactUrl, ClientError> {
+        let mut locations = headers.get_all(header::LOCATION).iter();
+        let target = locations
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| Url::parse(value).ok())
+            .filter(|url| {
+                locations.next().is_none()
+                    && url.scheme() == "https"
+                    && url.host_str() == Some("release-assets.githubusercontent.com")
+                    && url.port().is_none()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.fragment().is_none()
+                    && url.path().starts_with("/github-production-release-asset/")
+                    && !same_origin(url, &self.base_url)
+            })
+            .ok_or_else(|| ClientError::UnsafeUrl {
+                value: "OpenTofu release".to_owned(),
+                reason: "unexpected GitHub release redirect".to_owned(),
+            })?;
+        Ok(ArtifactUrl(target))
     }
 
     /// Stream an artifact to a private file, resuming a partial response with
@@ -1029,24 +1081,41 @@ impl Client {
 
     async fn get_artifact_retry(
         &self,
-        artifact: ArtifactUrl,
-        http: reqwest::Client,
+        mut artifact: ArtifactUrl,
+        mut http: reqwest::Client,
+        github_release: bool,
     ) -> Result<Vec<u8>, ClientError> {
         let path = url_label_url(artifact.as_url());
+        let mut may_redirect = github_release;
         let mut output = Vec::new();
         let mut last_error = None;
         let mut retry_after = None;
         for attempt in 0..MAX_ARTIFACT_ATTEMPTS {
-            let mut request = http.get(artifact.as_url().clone());
-            if !output.is_empty() {
-                request = request.header(header::RANGE, format!("bytes={}-", output.len()));
+            let send = |http: &reqwest::Client, artifact: &ArtifactUrl| {
+                let mut request = http.get(artifact.as_url().clone());
+                if !output.is_empty() {
+                    request = request.header(header::RANGE, format!("bytes={}-", output.len()));
+                }
+                request.send()
+            };
+            let mut result = send(&http, &artifact).await;
+            if may_redirect
+                && let Ok(response) = &result
+                && response.status() == StatusCode::FOUND
+            {
+                artifact = self.opentofu_redirect(response.headers())?;
+                http = self.public_release_http(&artifact).await?;
+                may_redirect = false;
+                // A new GET carries neither Terrence headers nor a Referer.
+                // Retrying a partial download resumes directly at this URL.
+                result = send(&http, &artifact).await;
             }
-            let response = match request.send().await {
+            let response = match result {
                 Ok(response) => response,
                 Err(source) => {
                     last_error = Some(ClientError::Network {
                         path: path.clone(),
-                        source,
+                        source: source.without_url(),
                     });
                     if attempt + 1 == MAX_ARTIFACT_ATTEMPTS {
                         break;
@@ -1061,7 +1130,16 @@ impl Client {
             if !response.status().is_success() {
                 let transient = is_transient(response.status());
                 retry_after = parse_retry_after(response.headers());
-                let error = self.http_error(response, &path).await;
+                // GitHub's redirect body or a CDN error can echo a signed URL.
+                let error = if github_release || response.status().is_redirection() {
+                    ClientError::Http {
+                        path: path.clone(),
+                        status: response.status(),
+                        body: "artifact download failed".to_owned(),
+                    }
+                } else {
+                    self.http_error(response, &path).await
+                };
                 if !transient || attempt + 1 == MAX_ARTIFACT_ATTEMPTS {
                     return Err(error);
                 }
@@ -1116,7 +1194,7 @@ impl Client {
                     Err(source) => {
                         last_error = Some(ClientError::Network {
                             path: path.clone(),
-                            source,
+                            source: source.without_url(),
                         });
                         failed = true;
                         break;
@@ -1683,7 +1761,10 @@ mod tests {
         assert_eq!(payload.phase, crate::protocol::Phase::Plan);
         assert_eq!(
             client
-                .get_artifact(&payload.data.configuration_version_url)
+                .get_artifact(
+                    &payload.data.configuration_version_url,
+                    ArtifactRedirects::Never
+                )
                 .await
                 .unwrap(),
             b"archive"
@@ -1782,6 +1863,78 @@ mod tests {
             url_label("https://objects.example.test/snapshot.tgz?X-Amz-Signature=secret#fragment"),
             "/snapshot.tgz"
         );
+    }
+
+    #[tokio::test]
+    async fn opentofu_handoff_requires_a_single_public_github_asset_location() {
+        let temp = tempdir().unwrap();
+        let mut client = Client::new(test_config("https://terrence.example", temp.path())).unwrap();
+        let location = "https://release-assets.githubusercontent.com/github-production-release-asset/679681371/0fedcba9-a5a4-4c76-9caf-52213d211f02?sig=secret";
+        let mut headers = header::HeaderMap::new();
+        headers.insert(header::LOCATION, location.parse().unwrap());
+        let asset = client.opentofu_redirect(&headers).unwrap();
+        assert_eq!(asset.as_url().as_str(), location);
+        assert!(!format!("{asset:?}").contains("secret"));
+        assert!(
+            !client
+                .artifact_hosts
+                .contains(asset.as_url().host_str().unwrap())
+        );
+        headers.append(header::LOCATION, location.parse().unwrap());
+        assert!(client.opentofu_redirect(&headers).is_err());
+
+        for invalid in [
+            location.replace("https://", "http://"),
+            location.replace("https://", "https://user:pass@"),
+            location.replace(".com/", ".com.example/"),
+            location.replace(".com/", ".com:8443/"),
+            location.replace("github-production-release-asset", "other"),
+            format!("{location}#fragment"),
+            "/relative?sig=secret".to_owned(),
+        ] {
+            headers.insert(header::LOCATION, invalid.parse().unwrap());
+            let error = client.opentofu_redirect(&headers).unwrap_err();
+            assert!(!format!("{error:?}").contains("secret"));
+        }
+
+        client.allow_private_artifacts = true;
+        let private = client
+            .resolve_url("https://127.0.0.1/asset?sig=secret")
+            .unwrap();
+        assert!(matches!(
+            client.public_release_http(&private).await,
+            Err(ClientError::UnsafeUrl { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn control_origin_artifacts_never_follow_or_expose_redirects() {
+        let server = MockServer::start().await;
+        let temp = tempdir().unwrap();
+        let client = Client::new(test_config(server.uri(), temp.path())).unwrap();
+        Mock::given(method("GET"))
+            .and(path("/tofu.zip"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", "/target?sig=secret")
+                    .set_body_string("Found: /target?sig=secret"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = client
+            .get_artifact("/tofu.zip", ArtifactRedirects::OpenTofuRelease)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ClientError::Http {
+                status: StatusCode::FOUND,
+                ..
+            }
+        ));
+        assert!(!format!("{error:?}").contains("secret"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

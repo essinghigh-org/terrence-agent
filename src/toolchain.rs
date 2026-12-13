@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use zip::ZipArchive;
 
-use crate::client::Client;
+use crate::client::{ArtifactRedirects, Client};
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -102,7 +102,7 @@ impl ToolchainResolver {
             }
         }
 
-        let (url, checksum) = self
+        let (url, checksum, redirects) = self
             .release_details(
                 client,
                 product,
@@ -131,7 +131,7 @@ impl ToolchainResolver {
         }
 
         let archive = client
-            .get_artifact(&url)
+            .get_artifact(&url, redirects)
             .await
             .map_err(|error| anyhow!(error))
             .context("download IaC release")?;
@@ -180,19 +180,27 @@ impl ToolchainResolver {
         requested_version: &str,
         release_url: &str,
         release_checksum: &str,
-    ) -> Result<(String, String)> {
+    ) -> Result<(String, String, ArtifactRedirects)> {
         let version = normalize_requested_version(requested_version)?;
         let filename = self.platform.archive_name(product, &version);
+        let official = release_url_for(product, &version, self.platform);
         let url = if release_url.is_empty() {
-            release_url_for(product, &version, self.platform)
+            &official
         } else {
             validate_platform_url(release_url, self.platform)?;
-            release_url.to_owned()
+            release_url
+        };
+        // Only the exact archive for this product, version and platform can
+        // opt into GitHub's handoff. Its manifest follows the same policy.
+        let redirects = if product == Product::OpenTofu && url == official {
+            ArtifactRedirects::OpenTofuRelease
+        } else {
+            ArtifactRedirects::Never
         };
         let checksum = if release_checksum.is_empty() {
-            let manifest_url = checksum_manifest_url(&url);
+            let manifest_url = checksum_manifest_url(url);
             let manifest = client
-                .get_artifact(&manifest_url)
+                .get_artifact(&manifest_url, redirects)
                 .await
                 .map_err(|error| anyhow!(error))
                 .context("download IaC release checksum manifest")?;
@@ -200,7 +208,7 @@ impl ToolchainResolver {
         } else {
             release_checksum.to_owned()
         };
-        Ok((url, checksum))
+        Ok((url.to_owned(), checksum, redirects))
     }
 
     async fn publish_archive(
@@ -722,6 +730,78 @@ mod tests {
             release_url_for(Product::OpenTofu, "1.2.3", platform),
             "https://github.com/opentofu/opentofu/releases/download/v1.2.3/tofu_1.2.3_linux_arm64.zip"
         );
+    }
+
+    #[tokio::test]
+    async fn redirects_require_the_exact_opentofu_release_for_this_job() {
+        use ArtifactRedirects::{Never, OpenTofuRelease};
+        use Product::{OpenTofu, Terraform};
+
+        let temp = tempdir().unwrap();
+        let client = Client::new(test_config("https://terrence.example", temp.path())).unwrap();
+        let resolver = ToolchainResolver::new(temp.path());
+        let url = release_url_for(OpenTofu, "1.9.0", resolver.platform);
+        assert_eq!(
+            checksum_manifest_url(&url),
+            "https://github.com/opentofu/opentofu/releases/download/v1.9.0/tofu_1.9.0_SHA256SUMS"
+        );
+        let digest = "a".repeat(64);
+        for (product, supplied, expected) in [
+            (OpenTofu, "", OpenTofuRelease),
+            (OpenTofu, url.as_str(), OpenTofuRelease),
+            (OpenTofu, &url.replace("1.9.0", "1.9.1"), Never),
+            (OpenTofu, &url.replace("/opentofu/", "/mirror/"), Never),
+            (OpenTofu, &format!("{url}?other"), Never),
+            (Terraform, url.as_str(), Never),
+            (Terraform, "", Never),
+        ] {
+            let (_, _, redirects) = resolver
+                .release_details(&client, product, "v1.9.0", supplied, &digest)
+                .await
+                .unwrap();
+            assert_eq!(redirects, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn opentofu_retries_the_manifest_and_rejects_corrupt_downloads_before_caching() {
+        let server = MockServer::start().await;
+        let temp = tempdir().unwrap();
+        let client = Client::new(test_config(server.uri(), temp.path())).unwrap();
+        let resolver = ToolchainResolver::new(temp.path());
+        let filename = resolver.platform.archive_name(Product::OpenTofu, "1.9.0");
+        let url = format!("{}/{filename}", server.uri());
+        let digest = "a".repeat(64);
+        for response in [
+            ResponseTemplate::new(503).insert_header("Retry-After", "0"),
+            ResponseTemplate::new(200).set_body_string(format!("{digest}  {filename}\n")),
+        ] {
+            Mock::given(method("GET"))
+                .and(path("/tofu_1.9.0_SHA256SUMS"))
+                .and(|request: &wiremock::Request| !request.headers.contains_key("authorization"))
+                .respond_with(response)
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path(format!("/{filename}")))
+            .and(|request: &wiremock::Request| !request.headers.contains_key("authorization"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"PK\x03\x04"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = resolver
+            .resolve(&client, Product::OpenTofu, "1.9.0", None, &url, "")
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("tofu checksum mismatch: expected {digest}"))
+        );
+        assert!(!temp.path().join("tofu").join(&digest).exists());
     }
 
     #[test]
