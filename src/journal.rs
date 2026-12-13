@@ -74,6 +74,10 @@ struct JournalFile {
     /// Only a positive marker proves commands could not have started.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     awaiting_work_dir: bool,
+    /// A bound standard apply is still downloading or verifying its plan.
+    /// Absence means "possibly started", including on older journals.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    preparing_apply: bool,
     /// Keep the opaque run directory after the completion ACK for an
     /// operator/state-recovery workflow. Older records default to cleanup.
     #[serde(default)]
@@ -89,6 +93,7 @@ pub struct JournalEntry {
     pub state: JournalState,
     pub retain_work_dir: bool,
     awaiting_work_dir: bool,
+    preparing_apply: bool,
     completion: Option<CompletionJob>,
 }
 
@@ -100,7 +105,11 @@ impl JournalEntry {
     pub fn apply_may_have_started(&self) -> bool {
         self.manifest.phase == "apply"
             && self.state == JournalState::Executing
-            && (!self.awaiting_work_dir || self.manifest.work_dir.is_some())
+            && if self.manifest.work_dir.is_none() {
+                !self.awaiting_work_dir
+            } else {
+                self.manifest.native_policy || !self.preparing_apply
+            }
     }
 
     // Legacy controllers can use one job ID for both phases. Only a fully
@@ -217,6 +226,7 @@ impl Journal {
             manifest,
             state: JournalState::Claimed,
             awaiting_work_dir: false,
+            preparing_apply: false,
             retain_work_dir: false,
             completion: None,
         };
@@ -242,7 +252,31 @@ impl Journal {
         {
             bail!("execution directory does not match its durable claim");
         }
+        if entry.awaiting_work_dir && entry.manifest.work_dir.is_none() {
+            entry.preparing_apply =
+                entry.manifest.phase == "apply" && !entry.manifest.native_policy;
+        }
         entry.manifest.work_dir = Some(directory.to_owned());
+        self.update(&entry, JournalState::Executing, None)?;
+        Ok(())
+    }
+
+    /// Cross the point of no return before dispatching a standard apply.
+    /// Never regenerate the preparation marker on redelivery or a rebind.
+    pub fn begin_standard_apply(
+        &self,
+        manifest: &ExecutionManifest,
+        directory: &Path,
+    ) -> Result<()> {
+        let mut entry = self.read(&self.path_for_job(&manifest.job_id))?;
+        if entry.state != JournalState::Executing
+            || !entry.preparing_apply
+            || entry.manifest.fingerprint != manifest.fingerprint
+            || entry.manifest.work_dir.as_deref() != Some(directory)
+        {
+            bail!("standard apply does not match a prepared execution");
+        }
+        entry.preparing_apply = false;
         self.update(&entry, JournalState::Executing, None)?;
         Ok(())
     }
@@ -259,6 +293,7 @@ impl Journal {
             manifest,
             state: entry.state,
             awaiting_work_dir: false,
+            preparing_apply: false,
             retain_work_dir,
             completion: entry.completion.clone(),
         };
@@ -362,6 +397,7 @@ impl Journal {
             // that publishes the directory, before the runner can proceed.
             awaiting_work_dir: state == JournalState::Executing
                 && entry.manifest.work_dir.is_none(),
+            preparing_apply: state == JournalState::Executing && entry.preparing_apply,
             retain_work_dir: entry.retain_work_dir,
             completion,
         };
@@ -375,6 +411,7 @@ impl Journal {
             manifest: file.manifest,
             state: file.state,
             awaiting_work_dir: file.awaiting_work_dir,
+            preparing_apply: file.preparing_apply,
             retain_work_dir: file.retain_work_dir,
             completion: file
                 .completion
@@ -422,7 +459,13 @@ impl Journal {
         *idle = None;
         fs::rename(&temporary, path)
             .with_context(|| format!("commit execution journal record {}", path.display()))?;
-        sync_directory(&self.root);
+        // A stale preparation marker after a power loss could misclassify
+        // an apply that already changed infrastructure. Fail before dispatch
+        // if the rename cannot be made durable.
+        #[cfg(unix)]
+        File::open(&self.root)?
+            .sync_all()
+            .context("sync execution journal directory")?;
         Ok(())
     }
 
@@ -476,15 +519,6 @@ fn set_private_mode(options: &mut OpenOptions, mode: u32) {
     options.mode(mode);
     #[cfg(not(unix))]
     let _ = (options, mode);
-}
-
-fn sync_directory(path: &Path) {
-    #[cfg(unix)]
-    if let Ok(directory) = File::open(path) {
-        let _ = directory.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = path;
 }
 
 #[cfg(test)]
@@ -807,6 +841,7 @@ mod tests {
                 manifest: job,
                 state: JournalState::CleanupDone,
                 awaiting_work_dir: false,
+                preparing_apply: false,
                 retain_work_dir: false,
                 completion: None,
             };

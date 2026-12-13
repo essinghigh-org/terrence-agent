@@ -99,7 +99,9 @@ The local `/doctor` endpoint is a non-failing health snapshot; use the
 
 ## Interrupted jobs
 
-Each job records its private work directory in the journal before running any commands. If the agent restarts before recording the directory, it reports that the apply never started. If the agent stops after recording the directory and before reporting completion, it keeps the directory and requests state recovery when it has a valid lease. Stop any surviving process and reconcile local state with the workspace before starting another run. An older execution record may lack both a path and proof that no commands ran. The agent still requests recovery in that case.
+The agent journals its private work directory before running any commands. An interruption before the directory is recorded cannot have started an apply. For a standard apply, the journal also records when the agent is still preparing the saved plan. A rejected snapshot or restart during that preparation fails the job without requesting state recovery. The agent clears this marker durably before dispatching the apply. Native jobs keep their earlier recovery boundary at directory registration.
+
+If the apply may have started, the agent keeps the directory and requests recovery under the original lease. Older records without proof that execution never started are treated the same way. Acknowledging that report does **not** mean the state was recovered. Stop any surviving process and reconcile local state with the workspace before starting another run. On a matching controller, the original owning agent can submit verified Terraform v4 state using the [recovery completion](#recovery-completion) below. Never rerun the apply to retrieve state.
 
 Some older controllers use one job ID for both plan and apply. The same agent can advance that job to apply once the plan is acknowledged and cleaned up. A different run, a stale lease or a repeated apply cannot restart the job.
 
@@ -121,7 +123,9 @@ Frozen policy sources, the private receipt key and owner captures stay outside t
 
 An apply failure can occur after resources change. The agent captures state into separate trusted storage and reports failure without claiming rollback. If completion or state publication fails, it retains the work directory and durable completion journal. An expired or canceled admitted native apply holds the server's workspace lock until state recovery is acknowledged. Stop the old execution and recover its retained state before using the existing operator recovery/force-unlock workflow; the agent does not automatically rerun that apply.
 
-After an interruption during a native apply, restart preserves the journal's `work_dir` and reports that recovery is required. Wait for the old native cgroup to be empty. Recover `terraform.tfstate` from that directory (beneath the configured workspace working directory, if any). The original owning agent may submit the retained raw JSON state through `PUT /api/agent/status`, authenticated with its agent token and `tfc-agent-id`, using the original fencing token:
+## Recovery completion
+
+For a standard or native apply, inspect the retained `work_dir` from the journal. Wait for any old execution to stop (including the native cgroup, if applicable). Check `terraform.tfstate` beneath the configured workspace working directory against the actual infrastructure and workspace history. The original owning agent may submit the verified raw JSON state through `PUT /api/agent/status`, authenticated with its existing agent identity and credentials, using the original fencing token:
 
 ```json
 {

@@ -235,6 +235,9 @@ impl Runner {
         journal: &Journal,
         claim: &ExecutionManifest,
     ) -> JobOutcome {
+        // Native execution keeps its existing admission boundary. For a
+        // standard apply, setup errors are safe until the durable handoff.
+        let mut needs_recovery = payload.phase == Phase::Apply && claim.native_policy;
         let control = ExecutionControl {
             remote: CancellationToken::new(),
             shutdown: self.shutdown.clone(),
@@ -258,7 +261,13 @@ impl Runner {
                                     payload.data.fencing_token,
                                     control.remote.clone(),
                                 );
-                                let result = self.run_inner(payload, &work_dir, control).await;
+                                let result = self
+                                    .run_inner(payload, &work_dir, control, || {
+                                        journal.begin_standard_apply(claim, &work_dir)?;
+                                        needs_recovery = true;
+                                        Ok(())
+                                    })
+                                    .await;
                                 heartbeat.abort();
                                 let _ = heartbeat.await;
                                 result
@@ -279,7 +288,7 @@ impl Runner {
             Err(error) => {
                 if let Some(canceled) = error.downcast_ref::<JobCanceled>() {
                     let mut message = canceled.to_string();
-                    if payload.phase == Phase::Apply {
+                    if needs_recovery {
                         message.push_str(
                             "; the apply may have left a Terraform state lock; verify no agent process remains before considering `terraform force-unlock`",
                         );
@@ -309,10 +318,10 @@ impl Runner {
                                 provenance_digest: None,
                                 log_incomplete: None,
                                 state_recovered: false,
-                                state_recovery_required: payload.phase == Phase::Apply,
+                                state_recovery_required: needs_recovery,
                                 apply_error: None,
                                 state_recovery_error: None,
-                                lifecycle: (payload.phase == Phase::Apply)
+                                lifecycle: needs_recovery
                                     .then(|| "applied_state_recovery_required".to_owned()),
                                 state_digest: None,
                                 state_bytes: None,
@@ -346,10 +355,10 @@ impl Runner {
                             provenance_digest: None,
                             log_incomplete: None,
                             state_recovered: false,
-                            state_recovery_required: payload.phase == Phase::Apply,
+                            state_recovery_required: needs_recovery,
                             apply_error: None,
                             state_recovery_error: None,
-                            lifecycle: (payload.phase == Phase::Apply)
+                            lifecycle: needs_recovery
                                 .then(|| "applied_state_recovery_required".to_owned()),
                             state_digest: None,
                             state_bytes: None,
@@ -382,6 +391,7 @@ impl Runner {
         payload: &AgentJobPayload,
         work_dir: &Path,
         control: ExecutionControl,
+        begin_standard_apply: impl FnOnce() -> Result<()>,
     ) -> Result<RunResult> {
         validate_payload_identifiers(payload)?;
         if let Some(reason) = control.reason() {
@@ -485,6 +495,7 @@ impl Runner {
                 log_stream.writer(),
                 deadline,
                 &control,
+                begin_standard_apply,
             )
             .await;
         let log_result = log_stream.finish(LOG_DRAIN_TIMEOUT).await;
@@ -662,6 +673,7 @@ impl Runner {
         log_writer: LogWriter,
         deadline: JobDeadline,
         control: &ExecutionControl,
+        begin_standard_apply: impl FnOnce() -> Result<()>,
     ) -> Result<RunResult> {
         match &payload.phase {
             Phase::Plan => {
@@ -956,6 +968,14 @@ impl Runner {
                         environment,
                         plan_manifest,
                     )?;
+                    if let Some(reason) = control.reason() {
+                        return Err(anyhow::Error::new(JobCanceled {
+                            reason,
+                            state: None,
+                        }));
+                    }
+                    deadline.remaining("apply")?;
+                    begin_standard_apply()?;
                 } else {
                     let init_args = vec![
                         "init".to_owned(),
@@ -2796,11 +2816,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_apply_snapshot_reports_failure_without_a_recovery_hold() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        let server = MockServer::start().await;
+        let config = test_config(server.uri(), temp.path());
+        let client = Client::new(config.clone()).unwrap();
+        let runner = Runner::new(client.clone());
+        let journal = Journal::open(temp.path()).unwrap();
+        let mut payload = test_payload("job-1", "run-1");
+        payload.phase = Phase::Apply;
+        payload.data.operation = "apply".to_owned();
+        payload.data.fencing_token = 7;
+        payload.apply = payload.plan.take();
+        Mock::given(method("POST"))
+            .and(path("/api/agent/register"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id":"agent-1", "agent_pool_id":"pool-1"
+            })))
+            .mount(&server)
+            .await;
+        client.register().await.unwrap();
+        Mock::given(method("GET"))
+            .and(path("/api/agent/jobs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&payload))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/filesystem"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"not a snapshot"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/api/agent/status"))
+            .and(body_partial_json(json!({"status":"busy"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/api/agent/status"))
+            .and(body_partial_json(
+                json!({"status":"idle","job":{"status":"errored","data":{
+                "operation":"apply", "fencing_token":7, "state_recovery_required":false,
+                "state_recovered":false
+                }}}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = crate::poll_once(
+            &client,
+            &runner,
+            &journal,
+            &config,
+            &Metrics::new(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, crate::PollResult::Job { single: false });
+        let stored = journal.claim(&payload).unwrap();
+        assert_eq!(stored.state, crate::journal::JournalState::CleanupDone);
+        assert!(!stored.retain_work_dir);
+        assert!(!stored.manifest.work_dir.unwrap().exists());
+        server.verify().await;
+    }
+
+    #[tokio::test]
     async fn interrupted_apply_reports_recovery_and_keeps_local_state_after_ack() {
         use wiremock::matchers::{body_partial_json, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        for native in [false, true] {
+        for (native, started) in [(false, false), (false, true), (true, true)] {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/api/agent/register"))
@@ -2812,7 +2905,7 @@ mod tests {
             Mock::given(method("PUT"))
                 .and(path("/api/agent/status"))
                 .and(body_partial_json(json!({"job":{"status":"errored","data":{
-                    "operation":"apply", "fencing_token":7, "state_recovery_required":true
+                    "operation":"apply", "fencing_token":7, "state_recovery_required":started
                 }}})))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
                 .expect(1)
@@ -2839,6 +2932,20 @@ mod tests {
             journal
                 .bind_work_dir(&executing.manifest, directory.path())
                 .unwrap();
+            if !native && started {
+                journal
+                    .begin_standard_apply(&executing.manifest, directory.path())
+                    .unwrap();
+                // Rebinding cannot put an executing apply back in preparation.
+                journal
+                    .bind_work_dir(&executing.manifest, directory.path())
+                    .unwrap();
+                assert!(
+                    journal
+                        .begin_standard_apply(&executing.manifest, directory.path())
+                        .is_err()
+                );
+            }
             let state = directory.path().join("terraform.tfstate");
             fs::write(&state, b"retained-state").unwrap();
 
@@ -2858,12 +2965,16 @@ mod tests {
             assert!(recovered.unfinished().unwrap().is_empty());
             let duplicate = recovered.claim(&payload).unwrap();
             assert_ne!(duplicate.state, crate::journal::JournalState::Claimed);
-            assert!(duplicate.retain_work_dir);
+            assert_eq!(duplicate.retain_work_dir, started);
             assert_eq!(
                 duplicate.manifest.work_dir.as_deref(),
                 Some(directory.path())
             );
-            assert_eq!(fs::read(state).unwrap(), b"retained-state");
+            if started {
+                assert_eq!(fs::read(state).unwrap(), b"retained-state");
+            } else {
+                assert!(!directory.path().exists());
+            }
             server.verify().await;
         }
     }
