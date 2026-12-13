@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::manifest::ExecutionManifest;
-use crate::protocol::{AgentJobPayload, CompletionData, CompletionJob, Phase};
+use crate::protocol::{APPLY_NOT_STARTED, AgentJobPayload, CompletionData, CompletionJob, Phase};
 
 const JOURNAL_DIR: &str = "journal";
 const JOURNAL_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -307,6 +307,23 @@ impl Journal {
     pub fn mark_completion_acked(&self, entry: &JournalEntry) -> Result<JournalEntry> {
         // Once the server has acknowledged the completion, no retry payload
         // is needed; keep only the manifest until the run directory is gone.
+        if !entry.retain_work_dir
+            && entry.manifest.phase == "apply"
+            && entry.manifest.work_dir.is_some()
+            && entry.completion.as_ref().is_some_and(|job| {
+                job.data.state_recovery_required
+                    || (matches!(job.status, "errored" | "canceled")
+                        && !job.data.state_recovered
+                        && job.data.lifecycle.as_deref() != Some(APPLY_NOT_STARTED))
+            })
+        {
+            // An older journal can report a false or absent recovery flag
+            // without proving it never ran. Acknowledge the original wire
+            // payload, but don't remove the operator's only local evidence.
+            let mut retained = entry.clone();
+            retained.retain_work_dir = true;
+            return self.update(&retained, JournalState::CompletionAcked, None);
+        }
         self.update(entry, JournalState::CompletionAcked, None)
     }
 
@@ -572,6 +589,49 @@ mod tests {
                 state_bytes: None,
                 state_artifact: None,
             },
+        }
+    }
+
+    #[test]
+    fn acknowledging_legacy_apply_error_preserves_local_work_without_claiming_not_started() {
+        let directory = tempdir().unwrap();
+        let journal = Journal::open(directory.path()).unwrap();
+        let mut job = manifest(directory.path());
+        for (name, lifecycle, state_recovered, requires_recovery, retain) in [
+            (
+                "legacy-restart",
+                Some("agent_restarted"),
+                false,
+                false,
+                true,
+            ),
+            ("legacy-error", None, false, false, true),
+            ("upload-error", None, true, true, true),
+            ("proved", Some(APPLY_NOT_STARTED), false, false, false),
+        ] {
+            job.job_id = name.to_owned();
+            let mut original = completion();
+            original.status = "errored";
+            original.data.lifecycle = lifecycle.map(str::to_owned);
+            original.data.state_recovered = state_recovered;
+            original.data.state_recovery_required = requires_recovery;
+            original.data.state = None;
+            original.data.json_state = None;
+            original.data.fencing_token = Some(job.fencing_token);
+            let claim = journal.start(job.clone()).unwrap();
+            journal
+                .record_completion(&claim, &original, job.work_dir.clone(), false)
+                .unwrap();
+            let reopened = Journal::open(directory.path()).unwrap();
+            let pending = reopened.start(job.clone()).unwrap();
+            let wire = serde_json::to_value(pending.completion().unwrap()).unwrap();
+            assert_eq!(wire["data"]["lifecycle"].as_str(), lifecycle);
+            assert_eq!(wire["data"]["state_recovery_required"], requires_recovery);
+            assert_eq!(wire["data"]["state_recovered"], state_recovered);
+            assert!(wire["data"].get("state").is_none());
+            let acked = reopened.mark_completion_acked(&pending).unwrap();
+            assert_eq!(acked.retain_work_dir, retain);
+            assert!(acked.completion().is_none());
         }
     }
 

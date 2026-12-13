@@ -696,6 +696,10 @@ pub struct CompletionData {
     pub state_artifact: Option<StateArtifact>,
 }
 
+/// Positive proof that the standard apply was never dispatched. Older
+/// agents and their stored completions do not carry this lifecycle.
+pub const APPLY_NOT_STARTED: &str = "apply_not_started";
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct StateArtifact {
     pub reference: String,

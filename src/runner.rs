@@ -34,8 +34,8 @@ use crate::manifest::ExecutionManifest;
 use crate::native::{NativeSession, PrivateDirectory};
 use crate::observability::Metrics;
 use crate::protocol::{
-    AgentJobPayload, CompletionData, CompletionJob, JobContainer, JobData, Phase, PlanCounts,
-    StateArtifact, state_outputs,
+    APPLY_NOT_STARTED, AgentJobPayload, CompletionData, CompletionJob, JobContainer, JobData,
+    Phase, PlanCounts, StateArtifact, state_outputs,
 };
 use crate::provenance::{
     AgentMetadata, ExecutionManifest as ProvenanceManifest, SandboxMetadata, ToolMetadata,
@@ -263,16 +263,20 @@ impl Runner {
                                 );
                                 let result = self
                                     .run_inner(payload, &work_dir, control, || {
-                                        journal.begin_standard_apply(claim, &work_dir)?;
+                                        // A mismatched or uncertain journal is
+                                        // not proof that apply never started.
                                         needs_recovery = true;
-                                        Ok(())
+                                        journal.begin_standard_apply(claim, &work_dir)
                                     })
                                     .await;
                                 heartbeat.abort();
                                 let _ = heartbeat.await;
                                 result
                             }
-                            Err(error) => Err(error),
+                            Err(error) => {
+                                needs_recovery = payload.phase == Phase::Apply;
+                                Err(error)
+                            }
                         },
                         Some(work_dir),
                     )
@@ -286,6 +290,14 @@ impl Runner {
                 work_dir,
             },
             Err(error) => {
+                let lifecycle = (payload.phase == Phase::Apply).then(|| {
+                    if needs_recovery {
+                        "applied_state_recovery_required"
+                    } else {
+                        APPLY_NOT_STARTED
+                    }
+                    .to_owned()
+                });
                 if let Some(canceled) = error.downcast_ref::<JobCanceled>() {
                     let mut message = canceled.to_string();
                     if needs_recovery {
@@ -321,8 +333,7 @@ impl Runner {
                                 state_recovery_required: needs_recovery,
                                 apply_error: None,
                                 state_recovery_error: None,
-                                lifecycle: needs_recovery
-                                    .then(|| "applied_state_recovery_required".to_owned()),
+                                lifecycle,
                                 state_digest: None,
                                 state_bytes: None,
                                 state_artifact: None,
@@ -358,8 +369,7 @@ impl Runner {
                             state_recovery_required: needs_recovery,
                             apply_error: None,
                             state_recovery_error: None,
-                            lifecycle: needs_recovery
-                                .then(|| "applied_state_recovery_required".to_owned()),
+                            lifecycle,
                             state_digest: None,
                             state_bytes: None,
                             state_artifact: None,
@@ -2804,6 +2814,14 @@ mod tests {
             assert_eq!(job["data"]["operation"], "apply");
             assert_eq!(job["data"]["state_recovery_required"], recovery);
             assert_eq!(
+                job["data"]["lifecycle"],
+                if recovery {
+                    "agent_restarted"
+                } else {
+                    APPLY_NOT_STARTED
+                }
+            );
+            assert_eq!(
                 job["error"].as_str().unwrap().contains("Check local state"),
                 recovery
             );
@@ -2863,7 +2881,7 @@ mod tests {
             .and(body_partial_json(
                 json!({"status":"idle","job":{"status":"errored","data":{
                 "operation":"apply", "fencing_token":7, "state_recovery_required":false,
-                "state_recovered":false
+                "state_recovered":false, "lifecycle":APPLY_NOT_STARTED
                 }}}),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
@@ -2905,7 +2923,8 @@ mod tests {
             Mock::given(method("PUT"))
                 .and(path("/api/agent/status"))
                 .and(body_partial_json(json!({"job":{"status":"errored","data":{
-                    "operation":"apply", "fencing_token":7, "state_recovery_required":started
+                    "operation":"apply", "fencing_token":7, "state_recovery_required":started,
+                    "state_recovered":false, "lifecycle":if started { "agent_restarted" } else { APPLY_NOT_STARTED }
                 }}})))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
                 .expect(1)

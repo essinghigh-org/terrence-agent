@@ -25,7 +25,7 @@ use client::{Client, ClientError};
 use config::{Config, request_forwarding_enabled};
 use journal::{Journal, JournalEntry, JournalState};
 use observability::Metrics;
-use protocol::{CompletionData, CompletionJob};
+use protocol::{APPLY_NOT_STARTED, CompletionData, CompletionJob};
 use runner::Runner;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
@@ -454,6 +454,9 @@ async fn finish_journal_entry(
             // Never execute an interrupted claim again. An apply interrupted
             // before the runner could start has no state to reconcile.
             let requires_recovery = entry.apply_may_have_started();
+            let apply_not_started = entry.manifest.phase == "apply"
+                && !entry.manifest.native_policy
+                && !requires_recovery;
             let completion = CompletionJob {
                 status: "errored",
                 error: Some(if requires_recovery {
@@ -484,7 +487,14 @@ async fn finish_journal_entry(
                     state_recovery_required: requires_recovery,
                     apply_error: None,
                     state_recovery_error: None,
-                    lifecycle: Some("agent_restarted".to_owned()),
+                    lifecycle: Some(
+                        if apply_not_started {
+                            APPLY_NOT_STARTED
+                        } else {
+                            "agent_restarted"
+                        }
+                        .to_owned(),
+                    ),
                     state_digest: None,
                     state_bytes: None,
                     state_artifact: None,
