@@ -147,16 +147,15 @@ impl Spool {
         #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
         recover_temporary_files(&path)?;
-        Self::scan(path)
+        Self::scan(path, 1)
     }
 
     // Only this uploader writes its spool. Recover order from disk on open,
     // then maintain the index after each successful rename or unlink.
-    fn scan(path: PathBuf) -> io::Result<Self> {
+    fn scan(path: PathBuf, mut next_sequence: u64) -> io::Result<Self> {
         let mut pending = BTreeSet::new();
         let mut more_pending = false;
         let mut bytes = 0_u64;
-        let mut next_sequence = 1_u64;
         for entry in fs::read_dir(&path)? {
             let entry = entry?;
             let file_type = entry.file_type()?;
@@ -193,7 +192,8 @@ impl Spool {
 
     fn next_for_replay(&mut self) -> io::Result<Option<&PendingChunk>> {
         if self.pending.is_empty() && self.more_pending {
-            *self = Self::scan(self.path.clone())?;
+            // Failed writes can consume sequences without a committed file.
+            *self = Self::scan(self.path.clone(), self.next_sequence)?;
         }
         // finish_log owns the final PUT. Replaying it here as well would
         // generate an extra empty terminator with a different sequence.
@@ -692,11 +692,29 @@ mod tests {
                 let sequence = spool.allocate_sequence();
                 assert_eq!(sequence, 2 * count + 1);
                 spool.store(sequence, ChunkKind::Chunk, b"new").unwrap();
+                // A failed write can leave its exclusive temporary file
+                // behind. A later index refill must not reuse that sequence.
+                let failed = spool.allocate_sequence();
+                let temporary = spool.path.join(format!(".{failed:020}.chunk.tmp"));
+                fs::write(temporary, b"partial").unwrap();
+                assert_eq!(
+                    spool
+                        .store(failed, ChunkKind::Chunk, b"lost")
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::AlreadyExists
+                );
             }
         }
         let last = spool.next_for_replay().unwrap().unwrap();
         assert_eq!(read_bytes(&last.path).unwrap(), b"new");
         assert_eq!(spool.bytes, 3);
+        spool.remove_first().unwrap();
+        let sequence = spool.allocate_sequence();
+        spool
+            .store(sequence, ChunkKind::Chunk, b"after refill")
+            .unwrap();
+        assert_eq!(sequence, 2 * count + 3);
         spool.remove_first().unwrap();
         assert!(spool.is_empty());
         assert_eq!(spool.bytes, 0);
