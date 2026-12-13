@@ -1268,6 +1268,7 @@ impl Client {
         // format used by tfc-agent.
         .header("tfc-agent-log-protocol-version", "1")
         .header("tfc-agent-log-sequence", sequence.to_string())
+        .timeout(self.artifact_idle_timeout)
         .body(body);
         let response = request
             .send()
@@ -1282,11 +1283,25 @@ impl Client {
         if !response.status().is_success() {
             return Err(self.http_error(response, &path).await);
         }
-        Ok(response
-            .headers()
-            .get("tfc-agent-log-ack")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok()))
+        let mut values = response.headers().get_all("tfc-agent-log-ack").iter();
+        let Some(value) = values.next() else {
+            // Legacy servers signal success only with the status code.
+            return Ok(None);
+        };
+        let ack = value
+            .to_str()
+            .ok()
+            .and_then(|text| text.parse::<u64>().ok());
+        if values.next().is_some()
+            || ack.is_none()
+            || !value.as_bytes().iter().all(u8::is_ascii_digit)
+        {
+            return Err(ClientError::Transport {
+                path,
+                reason: "invalid log acknowledgement".to_owned(),
+            });
+        }
+        Ok(ack)
     }
 
     async fn http_error(&self, response: reqwest::Response, path: &str) -> ClientError {
@@ -1564,6 +1579,26 @@ mod tests {
             terraform_path: None,
             tofu_path: None,
             landlock_runner: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_log_ack_is_never_treated_as_an_absent_legacy_header() {
+        let server = MockServer::start().await;
+        let client = Client::new(config(server.uri())).unwrap();
+        for (index, ack) in ["broken", "18446744073709551616", "+1", "1,2"]
+            .iter()
+            .enumerate()
+        {
+            let route = format!("/logs/{index}");
+            Mock::given(method("PATCH"))
+                .and(path(&route))
+                .respond_with(ResponseTemplate::new(200).insert_header("tfc-agent-log-ack", *ack))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let result = client.patch_log_chunk(&route, 1, b"output".to_vec()).await;
+            assert!(matches!(result, Err(ClientError::Transport { .. })));
         }
     }
 

@@ -162,6 +162,20 @@ support bundle is JSON with mode `0600` and contains only redacted settings.
 8. Pull the final state after apply and report it to Terrence.
 9. Report resource counts, status, errors, and state payloads.
 
+For a saved plan, the controller sends the producing job ID in
+`data.plan_job_id`. The agent checks that ID and the run ID against the
+snapshot manifest before a standard apply. A controller that omits the field
+must use the same job ID for both phases. Upgrade every controller before
+the agents so they all accept lease-bound artifact URLs. Separate plan
+and apply job IDs require both upgrades.
+
+Log chunks stay in a private spool scoped to the run, job, phase and lease.
+The agent retries failed uploads in order. A server that returns
+`tfc-agent-log-ack` must echo the chunk sequence, including the final PUT.
+Older servers can still acknowledge uploads with a successful HTTP status.
+The agent leaves old run-only spools out of new uploads because they cannot
+identify the original lease. Startup removes spools older than seven days.
+
 The agent rejects archive traversal paths, absolute archive paths, hard links,
 symlinks, unsupported archive entries, unsafe working directories, and
 non-absolute sandboxed binary paths. Credentials are excluded from filesystem

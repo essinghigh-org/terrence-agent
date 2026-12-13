@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
@@ -20,9 +21,12 @@ use crate::client::Client;
 const LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(750);
 const LOG_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_SPOOL_BYTES: u64 = 64 * 1024 * 1024;
+// Four full 64 MiB spools of 64 KiB chunks fit in this index. Sparse
+// output can produce many more tiny chunks, so keep only the oldest window.
+const MAX_SPOOL_INDEX: usize = 4096;
 const SPOOL_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// Remove only old, inactive per-run spools. Recent spools remain available
+/// Remove only old, inactive spools. Recent spools remain available
 /// for replay after a transient control-plane outage.
 pub fn cleanup_stale_spools(root: &Path) -> Result<()> {
     if !root.exists() {
@@ -100,9 +104,18 @@ impl LogStream {
             .clone()
     }
 
-    pub async fn finish(mut self) -> Result<LogDelivery> {
+    pub async fn finish(mut self, max_wait: Duration) -> Result<LogDelivery> {
         self.writer.take();
-        self.task.await.context("join log uploader")
+        match time::timeout(max_wait, &mut self.task).await {
+            Ok(result) => result.context("join log uploader"),
+            Err(_) => {
+                // Dropping a JoinHandle detaches the uploader. Stop it before
+                // the lease ends, leaving pending spool files intact.
+                self.task.abort();
+                let _ = self.task.await;
+                Err(anyhow!("timed out waiting for log uploads"))
+            }
+        }
     }
 }
 
@@ -112,17 +125,20 @@ enum ChunkKind {
     Terminator,
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct PendingChunk {
     sequence: u64,
     kind: ChunkKind,
     path: PathBuf,
+    size: u64,
 }
 
 struct Spool {
     path: PathBuf,
     bytes: u64,
     next_sequence: u64,
+    pending: BTreeSet<PendingChunk>,
+    more_pending: bool,
 }
 
 impl Spool {
@@ -131,6 +147,14 @@ impl Spool {
         #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
         recover_temporary_files(&path)?;
+        Self::scan(path)
+    }
+
+    // Only this uploader writes its spool. Recover order from disk on open,
+    // then maintain the index after each successful rename or unlink.
+    fn scan(path: PathBuf) -> io::Result<Self> {
+        let mut pending = BTreeSet::new();
+        let mut more_pending = false;
         let mut bytes = 0_u64;
         let mut next_sequence = 1_u64;
         for entry in fs::read_dir(&path)? {
@@ -141,43 +165,44 @@ impl Spool {
             }
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            let Some((sequence, _)) = parse_name(&name) else {
+            let Some((sequence, kind)) = parse_name(&name) else {
                 continue;
             };
             let size = entry.metadata()?.len();
             bytes = bytes.saturating_add(size);
             next_sequence = next_sequence.max(sequence.saturating_add(1));
+            pending.insert(PendingChunk {
+                sequence,
+                kind,
+                path: entry.path(),
+                size,
+            });
+            if pending.len() > MAX_SPOOL_INDEX {
+                pending.pop_last();
+                more_pending = true;
+            }
         }
         Ok(Self {
             path,
             bytes,
             next_sequence,
+            pending,
+            more_pending,
         })
     }
 
-    fn pending(&self) -> io::Result<Vec<PendingChunk>> {
-        let mut pending = Vec::new();
-        for entry in fs::read_dir(&self.path)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let Some((sequence, kind)) = parse_name(&name) else {
-                continue;
-            };
-            pending.push(PendingChunk {
-                sequence,
-                kind,
-                path: entry.path(),
-            });
+    fn next_for_replay(&mut self) -> io::Result<Option<&PendingChunk>> {
+        if self.pending.is_empty() && self.more_pending {
+            *self = Self::scan(self.path.clone())?;
         }
-        pending.sort();
-        Ok(pending)
+        // finish_log owns the final PUT. Replaying it here as well would
+        // generate an extra empty terminator with a different sequence.
+        Ok(self.pending.first().filter(|chunk| {
+            chunk.kind == ChunkKind::Chunk || self.pending.len() > 1 || self.more_pending
+        }))
     }
 
-    fn store(&mut self, sequence: u64, kind: ChunkKind, bytes: &[u8]) -> io::Result<PathBuf> {
+    fn store(&mut self, sequence: u64, kind: ChunkKind, bytes: &[u8]) -> io::Result<()> {
         let size = bytes.len() as u64;
         if self.bytes.saturating_add(size) > MAX_SPOOL_BYTES {
             return Err(io::Error::new(
@@ -202,25 +227,37 @@ impl Spool {
         drop(file);
         fs::rename(&temporary, &path)?;
         self.bytes = self.bytes.saturating_add(size);
-        Ok(path)
+        // Newly allocated sequences always follow any unindexed files.
+        if !self.more_pending && self.pending.len() < MAX_SPOOL_INDEX {
+            self.pending.insert(PendingChunk {
+                sequence,
+                kind,
+                path,
+                size,
+            });
+        } else {
+            self.more_pending = true;
+        }
+        Ok(())
     }
 
-    fn remove(&mut self, pending: &PendingChunk) -> io::Result<()> {
-        let size = fs::metadata(&pending.path)
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
-        match fs::remove_file(&pending.path) {
-            Ok(()) => {
-                self.bytes = self.bytes.saturating_sub(size);
-                Ok(())
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
+    fn remove_first(&mut self) -> io::Result<()> {
+        let first = self
+            .pending
+            .first()
+            .expect("only acknowledged chunks are removed");
+        match fs::remove_file(&first.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
+        self.bytes = self.bytes.saturating_sub(first.size);
+        self.pending.pop_first();
+        Ok(())
     }
 
     fn is_empty(&self) -> bool {
-        self.bytes == 0
+        self.pending.is_empty() && !self.more_pending
     }
 
     fn allocate_sequence(&mut self) -> u64 {
@@ -268,6 +305,45 @@ fn parse_name(name: &str) -> Option<(u64, ChunkKind)> {
     Some((sequence, kind))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flush {
+    Full,
+    Timer,
+    End,
+}
+
+// The server decodes each PATCH independently. Only the last three bytes
+// can be a partial UTF-8 scalar. Pass invalid input through unchanged.
+fn complete_prefix(bytes: &[u8]) -> usize {
+    let offset = bytes.len().saturating_sub(3);
+    let tail = &bytes[offset..];
+    let Some(start) = tail.iter().rposition(|byte| byte & 0xc0 != 0x80) else {
+        return bytes.len();
+    };
+    if std::str::from_utf8(&tail[start..]).is_err_and(|err| err.error_len().is_none()) {
+        offset + start
+    } else {
+        bytes.len()
+    }
+}
+
+fn take_chunk(buffer: &mut Vec<u8>, flush: Flush) -> Option<Vec<u8>> {
+    let end = if buffer.len() >= LOG_CHUNK_BYTES {
+        complete_prefix(&buffer[..LOG_CHUNK_BYTES])
+    } else {
+        match flush {
+            Flush::Full => return None,
+            Flush::Timer => complete_prefix(buffer),
+            Flush::End => buffer.len(),
+        }
+    };
+    match end {
+        0 => None,
+        n if n == buffer.len() => Some(std::mem::take(buffer)),
+        n => Some(buffer.drain(..n).collect()),
+    }
+}
+
 async fn upload_logs(
     client: Client,
     url: String,
@@ -289,71 +365,34 @@ async fn upload_logs(
     ticker.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
 
     loop {
-        tokio::select! {
+        let flush = tokio::select! {
             chunk = receiver.recv() => match chunk {
                 Some(chunk) => {
                     buffer.extend_from_slice(&chunk);
-                    while buffer.len() >= LOG_CHUNK_BYTES {
-                        let chunk = buffer.drain(..LOG_CHUNK_BYTES).collect::<Vec<_>>();
-                        flush_chunk(
-                            &client,
-                            &url,
-                            spool.as_mut(),
-                            chunk,
-                            &mut last_acked,
-                            &incomplete,
-                        ).await;
-                    }
+                    Flush::Full
                 }
-                None => {
-                    if !buffer.is_empty() {
-                        let chunk = std::mem::take(&mut buffer);
-                        flush_chunk(
-                            &client,
-                            &url,
-                            spool.as_mut(),
-                            chunk,
-                            &mut last_acked,
-                            &incomplete,
-                        ).await;
-                    }
-                    replay_pending(
-                        &client,
-                        &url,
-                        spool.as_mut(),
-                        &mut last_acked,
-                        &incomplete,
-                    ).await;
-                    finish_log(
-                        &client,
-                        &url,
-                        spool.as_mut(),
-                        last_acked,
-                        &incomplete,
-                    ).await;
-                    break;
-                }
+                None => Flush::End,
             },
-            _ = ticker.tick() => {
-                if !buffer.is_empty() {
-                    let chunk = std::mem::take(&mut buffer);
-                    flush_chunk(
-                        &client,
-                        &url,
-                        spool.as_mut(),
-                        chunk,
-                        &mut last_acked,
-                        &incomplete,
-                    ).await;
-                }
-                replay_pending(
-                    &client,
-                    &url,
-                    spool.as_mut(),
-                    &mut last_acked,
-                    &incomplete,
-                ).await;
-            }
+            _ = ticker.tick() => Flush::Timer,
+        };
+        while let Some(chunk) = take_chunk(&mut buffer, flush) {
+            flush_chunk(
+                &client,
+                &url,
+                spool.as_mut(),
+                chunk,
+                &mut last_acked,
+                &incomplete,
+            )
+            .await;
+        }
+        if flush == Flush::Full {
+            continue;
+        }
+        replay_pending(&client, &url, spool.as_mut(), &mut last_acked, &incomplete).await;
+        if flush == Flush::End {
+            finish_log(&client, &url, spool.as_mut(), last_acked, &incomplete).await;
+            break;
         }
     }
 
@@ -374,28 +413,13 @@ async fn flush_chunk(
         incomplete.store(true, Ordering::Release);
         return;
     };
-    let backlog = match spool.pending() {
-        Ok(pending) => !pending.is_empty(),
-        Err(error) => {
-            incomplete.store(true, Ordering::Release);
-            warn!(error = %error, "failed to inspect log spool before upload");
-            true
-        }
-    };
+    let backlog = !spool.is_empty();
     let sequence = spool.allocate_sequence();
-    let path = match spool.store(sequence, ChunkKind::Chunk, &bytes) {
-        Ok(path) => path,
-        Err(error) => {
-            incomplete.store(true, Ordering::Release);
-            warn!(sequence, error = %error, "failed to persist log chunk");
-            return;
-        }
-    };
-    let pending = PendingChunk {
-        sequence,
-        kind: ChunkKind::Chunk,
-        path,
-    };
+    if let Err(error) = spool.store(sequence, ChunkKind::Chunk, &bytes) {
+        incomplete.store(true, Ordering::Release);
+        warn!(sequence, error = %error, "failed to persist log chunk");
+        return;
+    }
     if backlog {
         // Preserve wire ordering: replay the oldest durable sequence before
         // attempting this newly persisted chunk.
@@ -408,7 +432,7 @@ async fn flush_chunk(
     .is_ok()
     {
         *last_acked = Some((sequence, bytes));
-        if let Err(error) = spool.remove(&pending) {
+        if let Err(error) = spool.remove_first() {
             incomplete.store(true, Ordering::Release);
             warn!(sequence, error = %error, "failed to remove acknowledged log chunk");
         }
@@ -429,33 +453,35 @@ async fn replay_pending(
         incomplete.store(true, Ordering::Release);
         return;
     };
-    let pending = match spool.pending() {
-        Ok(pending) => pending,
-        Err(error) => {
-            incomplete.store(true, Ordering::Release);
-            warn!(error = %error, "failed to enumerate durable log spool");
-            return;
-        }
-    };
-    for chunk in pending {
+    loop {
+        let chunk = match spool.next_for_replay() {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(error) => {
+                incomplete.store(true, Ordering::Release);
+                warn!(error = %error, "failed to enumerate durable log spool");
+                break;
+            }
+        };
+        let sequence = chunk.sequence;
         let bytes = match read_bytes(&chunk.path) {
             Ok(bytes) => bytes,
             Err(error) => {
                 incomplete.store(true, Ordering::Release);
-                warn!(sequence = chunk.sequence, error = %error, "failed to read durable log chunk");
-                continue;
+                warn!(sequence, error = %error, "failed to read durable log chunk");
+                break;
             }
         };
         let result = match chunk.kind {
             ChunkKind::Chunk => {
-                retry_log(chunk.sequence, || {
-                    client.patch_log_chunk(url, chunk.sequence, bytes.clone())
+                retry_log(sequence, || {
+                    client.patch_log_chunk(url, sequence, bytes.clone())
                 })
                 .await
             }
             ChunkKind::Terminator => {
-                retry_log(chunk.sequence, || {
-                    client.put_log_chunk(url, chunk.sequence, bytes.clone())
+                retry_log(sequence, || {
+                    client.put_log_chunk(url, sequence, bytes.clone())
                 })
                 .await
             }
@@ -463,15 +489,16 @@ async fn replay_pending(
         match result {
             Ok(()) => {
                 if chunk.kind == ChunkKind::Chunk {
-                    *last_acked = Some((chunk.sequence, bytes));
+                    *last_acked = Some((sequence, bytes));
                 }
-                if let Err(error) = spool.remove(&chunk) {
+                if let Err(error) = spool.remove_first() {
                     incomplete.store(true, Ordering::Release);
-                    warn!(sequence = chunk.sequence, error = %error, "failed to remove acknowledged log chunk");
+                    warn!(sequence, error = %error, "failed to remove acknowledged log chunk");
+                    break;
                 }
             }
             Err(error) => {
-                warn!(sequence = chunk.sequence, error = %error, "log chunk upload failed; will retry");
+                warn!(sequence, error = %error, "log chunk upload failed; will retry");
                 break;
             }
         }
@@ -489,25 +516,18 @@ async fn finish_log(
         incomplete.store(true, Ordering::Release);
         return;
     };
-    let pending = match spool.pending() {
-        Ok(pending) => pending,
-        Err(error) => {
-            incomplete.store(true, Ordering::Release);
-            warn!(error = %error, "failed to inspect log spool before terminator");
-            return;
-        }
-    };
-    if pending.iter().any(|chunk| chunk.kind == ChunkKind::Chunk) {
+    if spool.more_pending
+        || spool
+            .pending
+            .iter()
+            .any(|chunk| chunk.kind == ChunkKind::Chunk)
+    {
         incomplete.store(true, Ordering::Release);
         return;
     }
-    let existing_terminator = pending
-        .iter()
-        .find(|chunk| chunk.kind == ChunkKind::Terminator)
-        .cloned();
-    let (sequence, bytes, pending) = match existing_terminator {
+    let (sequence, bytes) = match spool.pending.first() {
         Some(pending) => match read_bytes(&pending.path) {
-            Ok(bytes) => (pending.sequence, bytes, pending),
+            Ok(bytes) => (pending.sequence, bytes),
             Err(error) => {
                 incomplete.store(true, Ordering::Release);
                 warn!(sequence = pending.sequence, error = %error, "failed to read final log terminator");
@@ -517,23 +537,12 @@ async fn finish_log(
         None => {
             let (sequence, bytes) =
                 last_acked.unwrap_or_else(|| (spool.allocate_sequence(), Vec::new()));
-            let path = match spool.store(sequence, ChunkKind::Terminator, &bytes) {
-                Ok(path) => path,
-                Err(error) => {
-                    incomplete.store(true, Ordering::Release);
-                    warn!(sequence, error = %error, "failed to persist final log terminator");
-                    return;
-                }
-            };
-            (
-                sequence,
-                bytes,
-                PendingChunk {
-                    sequence,
-                    kind: ChunkKind::Terminator,
-                    path,
-                },
-            )
+            if let Err(error) = spool.store(sequence, ChunkKind::Terminator, &bytes) {
+                incomplete.store(true, Ordering::Release);
+                warn!(sequence, error = %error, "failed to persist final log terminator");
+                return;
+            }
+            (sequence, bytes)
         }
     };
     match retry_log(sequence, || {
@@ -542,7 +551,7 @@ async fn finish_log(
     .await
     {
         Ok(()) => {
-            if let Err(error) = spool.remove(&pending) {
+            if let Err(error) = spool.remove_first() {
                 incomplete.store(true, Ordering::Release);
                 warn!(sequence, error = %error, "failed to remove acknowledged log terminator");
             }
@@ -601,6 +610,79 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn every_unicode_scalar_flushes_only_when_whole() {
+        let mut storage = [0; 4];
+        for scalar in (0..=char::MAX as u32).filter_map(char::from_u32) {
+            let bytes = scalar.encode_utf8(&mut storage).as_bytes();
+            for split in 1..bytes.len() {
+                assert_eq!(complete_prefix(&bytes[..split]), 0);
+            }
+            assert_eq!(complete_prefix(bytes), bytes.len());
+        }
+    }
+
+    #[test]
+    fn full_chunks_preserve_utf8_at_every_scalar_boundary() {
+        for scalar in ["x", "ø", "香", "🌏"] {
+            for split in 0..=scalar.len() {
+                let prefix = "a".repeat(LOG_CHUNK_BYTES - split);
+                let mut buffer = format!("{prefix}{scalar}港").into_bytes();
+                let first = take_chunk(&mut buffer, Flush::Full).unwrap();
+                if split == scalar.len() {
+                    assert_eq!(first.len(), LOG_CHUNK_BYTES);
+                    assert!(first.ends_with(scalar.as_bytes()));
+                    assert_eq!(buffer, "港".as_bytes());
+                } else {
+                    assert_eq!(first, prefix.as_bytes());
+                    assert_eq!(buffer, format!("{scalar}港").as_bytes());
+                }
+                assert!(take_chunk(&mut buffer, Flush::Full).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn timer_keeps_only_an_incomplete_scalar_until_more_bytes_or_eof() {
+        let scalar = "🌏".as_bytes();
+        for split in 1..scalar.len() {
+            let mut buffer = b"plan: ".to_vec();
+            buffer.extend_from_slice(&scalar[..split]);
+            assert_eq!(take_chunk(&mut buffer, Flush::Timer).unwrap(), b"plan: ");
+            assert!(take_chunk(&mut buffer, Flush::Timer).is_none());
+            let mut truncated = buffer.clone();
+            assert_eq!(
+                take_chunk(&mut truncated, Flush::End).unwrap(),
+                scalar[..split]
+            );
+            assert!(truncated.is_empty());
+            buffer.extend_from_slice(&scalar[split..]);
+            assert_eq!(take_chunk(&mut buffer, Flush::Timer).unwrap(), scalar);
+            assert!(buffer.is_empty());
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_always_makes_bounded_progress_without_byte_loss() {
+        let input = [0x80, 0xff, 0xf5, 0x80, 0xc0, 0xed, 0xa0, 0xf0, 0x90, 0x80];
+        let mut buffer = Vec::new();
+        let mut output = Vec::new();
+        for byte in input {
+            buffer.push(byte);
+            if let Some(chunk) = take_chunk(&mut buffer, Flush::Timer) {
+                output.extend(chunk);
+            }
+            assert!(buffer.len() <= 3);
+        }
+        output.extend(take_chunk(&mut buffer, Flush::End).unwrap());
+        assert_eq!(output, input);
+        let mut invalid = vec![0x80; LOG_CHUNK_BYTES];
+        assert_eq!(
+            take_chunk(&mut invalid, Flush::Full).unwrap().len(),
+            LOG_CHUNK_BYTES
+        );
+    }
+
+    #[test]
     fn spool_names_round_trip() {
         assert_eq!(
             parse_name("00000000000000000007.chunk"),
@@ -617,11 +699,90 @@ mod tests {
     fn spool_is_bounded_and_persistent() {
         let temp = tempdir().unwrap();
         let mut spool = Spool::open(temp.path().join("run")).unwrap();
-        let path = spool.store(1, ChunkKind::Chunk, b"hello").unwrap();
-        assert_eq!(read_bytes(&path).unwrap(), b"hello");
+        spool.store(1, ChunkKind::Chunk, b"hello").unwrap();
+        assert_eq!(
+            read_bytes(&spool.pending.first().unwrap().path).unwrap(),
+            b"hello"
+        );
         drop(spool);
         let reopened = Spool::open(temp.path().join("run")).unwrap();
-        assert_eq!(reopened.pending().unwrap().len(), 1);
+        assert_eq!(reopened.pending.len(), 1);
+    }
+
+    #[test]
+    fn sparse_backlog_replays_in_sequence_across_index_windows() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("run");
+        fs::create_dir(&path).unwrap();
+        // Leave gaps, as a failed write may already have allocated a sequence.
+        let count = MAX_SPOOL_INDEX as u64 + 2;
+        for i in (1..=count).rev() {
+            fs::write(path.join(format!("{}.chunk", 2 * i)), b"x").unwrap();
+        }
+        let mut spool = Spool::open(path).unwrap();
+        assert_eq!(spool.pending.len(), MAX_SPOOL_INDEX);
+        assert_eq!(spool.bytes, count);
+        for i in 1..=count {
+            assert!(!spool.is_empty());
+            let pending = spool.next_for_replay().unwrap().unwrap();
+            assert_eq!(pending.sequence, 2 * i);
+            spool.remove_first().unwrap();
+            if i == 1 {
+                // A newly persisted entry cannot jump ahead of unindexed files.
+                let sequence = spool.allocate_sequence();
+                assert_eq!(sequence, 2 * count + 1);
+                spool.store(sequence, ChunkKind::Chunk, b"new").unwrap();
+            }
+        }
+        let last = spool.next_for_replay().unwrap().unwrap();
+        assert_eq!(read_bytes(&last.path).unwrap(), b"new");
+        assert_eq!(spool.bytes, 3);
+        spool.remove_first().unwrap();
+        assert!(spool.is_empty());
+        assert_eq!(spool.bytes, 0);
+    }
+
+    #[test]
+    fn quota_release_and_empty_terminator_survive_recovery() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("run");
+        fs::create_dir(&path).unwrap();
+        let file = fs::File::create(path.join("1.chunk")).unwrap();
+        file.set_len(MAX_SPOOL_BYTES).unwrap();
+        let mut spool = Spool::open(path.clone()).unwrap();
+        let error = spool.store(2, ChunkKind::Chunk, b"x").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::QuotaExceeded);
+        spool.remove_first().unwrap();
+        assert!(spool.is_empty());
+        spool.store(2, ChunkKind::Terminator, b"").unwrap();
+        let mut spool = Spool::open(path).unwrap();
+        assert_eq!(spool.bytes, 0);
+        assert!(!spool.is_empty());
+        assert!(spool.next_for_replay().unwrap().is_none());
+        let terminator = spool.pending.first().unwrap();
+        assert_eq!(terminator.kind, ChunkKind::Terminator);
+        assert_eq!(terminator.sequence, 2);
+        spool.remove_first().unwrap();
+        assert!(spool.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stalled_log_sink_cannot_hold_completion_or_outlive_the_lease() {
+        let task = tokio::spawn(std::future::pending::<LogDelivery>());
+        let handle = task.abort_handle();
+        let stream = LogStream { writer: None, task };
+        assert!(stream.finish(Duration::ZERO).await.is_err());
+        assert!(handle.is_finished());
+    }
+
+    #[tokio::test]
+    async fn log_ack_retries_a_stale_sequence_and_accepts_legacy_servers() {
+        let mut replies = [Some(3), Some(4)].into_iter();
+        retry_log(4, || std::future::ready(Ok(replies.next().unwrap())))
+            .await
+            .unwrap();
+        assert!(replies.next().is_none());
+        retry_log(4, || std::future::ready(Ok(None))).await.unwrap();
     }
 
     #[test]
@@ -631,7 +792,7 @@ mod tests {
         fs::create_dir_all(&path).unwrap();
         fs::write(path.join(".00000000000000000001.chunk.tmp"), b"hello").unwrap();
         let spool = Spool::open(path.clone()).unwrap();
-        assert_eq!(spool.pending().unwrap().len(), 1);
+        assert_eq!(spool.pending.len(), 1);
         assert_eq!(
             fs::read(path.join("00000000000000000001.chunk")).unwrap(),
             b"hello"

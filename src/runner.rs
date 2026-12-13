@@ -48,6 +48,8 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const HEARTBEAT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const JOB_CONTROL_INTERVAL: Duration = Duration::from_secs(5);
 const CANCEL_STATE_TIMEOUT: Duration = Duration::from_secs(30);
+// A slow log sink must leave time to report completion and publish state.
+const LOG_DRAIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const MIN_JOB_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_JOB_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -251,7 +253,19 @@ impl Runner {
                     };
                     (
                         match recorded {
-                            Ok(()) => self.run_inner(payload, &work_dir, control).await,
+                            Ok(()) => {
+                                // The lease also covers snapshot download, tool setup
+                                // and log replay after the command has exited.
+                                let heartbeat = self.start_heartbeat(
+                                    &payload.job_id,
+                                    payload.data.fencing_token,
+                                    control.remote.clone(),
+                                );
+                                let result = self.run_inner(payload, &work_dir, control).await;
+                                heartbeat.abort();
+                                let _ = heartbeat.await;
+                                result
+                            }
                             Err(error) => Err(error),
                         },
                         Some(work_dir),
@@ -461,15 +475,7 @@ impl Runner {
         let log_stream = LogStream::new(
             self.client.clone(),
             payload.data.terraform_log_url.clone(),
-            self.config
-                .data_dir
-                .join("log-spool")
-                .join(&payload.data.run_id),
-        );
-        let heartbeat = self.start_heartbeat(
-            &payload.job_id,
-            payload.data.fencing_token,
-            control.remote.clone(),
+            log_spool_path(&self.config.data_dir, payload),
         );
         let mut execution = self
             .execute_phase(
@@ -486,8 +492,7 @@ impl Runner {
                 &control,
             )
             .await;
-        heartbeat.abort();
-        let log_result = log_stream.finish().await;
+        let log_result = log_stream.finish(LOG_DRAIN_TIMEOUT).await;
         match log_result {
             Ok(log_result) => {
                 if let Ok(result) = &mut execution {
@@ -2046,6 +2051,25 @@ fn read_inline_state(path: &Path) -> Result<(String, String)> {
     Ok((state, state_outputs(&parsed)))
 }
 
+// A run can have plan, apply and replacement jobs. Never replay another
+// lease's pending chunks against the current signed URL. A fixed-length key
+// fits even maximum-length IDs. '~' cannot prefix a legacy run-ID directory.
+fn log_spool_path(data_dir: &Path, payload: &AgentJobPayload) -> PathBuf {
+    let mut key = Sha256::new();
+    for id in [
+        payload.data.run_id.as_str(),
+        &payload.job_id,
+        payload.phase.as_str(),
+    ] {
+        key.update(id.as_bytes());
+        key.update([0]);
+    }
+    key.update(payload.data.fencing_token.to_le_bytes());
+    data_dir
+        .join("log-spool")
+        .join(format!("~{:x}", key.finalize()))
+}
+
 fn artifact_reference(value: &str) -> String {
     Url::parse(value)
         .map(|url| url.path().to_owned())
@@ -2881,6 +2905,24 @@ mod tests {
             plan: Some(JobContainer::default()),
             apply: None,
         }
+    }
+
+    #[test]
+    fn spool_replays_only_the_same_job_and_lease() {
+        let root = Path::new("data");
+        let mut claim = test_payload("job", "run");
+        let spool = log_spool_path(root, &claim);
+        assert_eq!(spool.parent().unwrap(), root.join("log-spool"));
+        assert_ne!(spool, root.join("log-spool/run"));
+        claim.data.terraform_log_url = "/log?signature=rotated".into();
+        assert_eq!(spool, log_spool_path(root, &claim));
+        claim.data.fencing_token = 1;
+        assert_ne!(spool, log_spool_path(root, &claim));
+        claim.data.fencing_token = 0;
+        claim.phase = Phase::Apply;
+        assert_ne!(spool, log_spool_path(root, &claim));
+        assert_ne!(spool, log_spool_path(root, &test_payload("other", "run")));
+        assert_ne!(spool, log_spool_path(root, &test_payload("job", "other")));
     }
 
     #[test]
