@@ -24,6 +24,7 @@ const MAX_SPOOL_BYTES: u64 = 64 * 1024 * 1024;
 // Four full 64 MiB spools of 64 KiB chunks fit in this index. Sparse
 // output can produce many more tiny chunks, so keep only the oldest window.
 const MAX_SPOOL_INDEX: usize = 4096;
+const CLEANUP_MARKER: &str = ".acknowledged";
 const SPOOL_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Remove only old, inactive spools. Recent spools remain available
@@ -139,6 +140,9 @@ struct Spool {
     next_sequence: u64,
     pending: BTreeSet<PendingChunk>,
     more_pending: bool,
+    // ACKs arrive in replay order. One cursor covers all earlier failed
+    // unlinks without an unbounded collection of file names.
+    cleanup_through: Option<(u64, ChunkKind)>,
 }
 
 impl Spool {
@@ -146,13 +150,21 @@ impl Spool {
         fs::create_dir_all(&path)?;
         #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-        recover_temporary_files(&path)?;
-        Self::scan(path, 1)
+        let cleanup_through = recover_temporary_files(&path)?;
+        Self::scan(path, 1, cleanup_through)
     }
 
     // Only this uploader writes its spool. Recover order from disk on open,
     // then maintain the index after each successful rename or unlink.
-    fn scan(path: PathBuf, mut next_sequence: u64) -> io::Result<Self> {
+    fn scan(
+        path: PathBuf,
+        mut next_sequence: u64,
+        cleanup_through: Option<(u64, ChunkKind)>,
+    ) -> io::Result<Self> {
+        let mut cleanup_pending = false;
+        if let Some((sequence, _)) = cleanup_through {
+            next_sequence = next_sequence.max(sequence.saturating_add(1));
+        }
         let mut pending = BTreeSet::new();
         let mut more_pending = false;
         let mut bytes = 0_u64;
@@ -168,6 +180,15 @@ impl Spool {
                 continue;
             };
             let size = entry.metadata()?.len();
+            if cleanup_through.is_some_and(|ack| (sequence, kind) <= ack) {
+                if let Err(error) = fs::remove_file(entry.path())
+                    && error.kind() != io::ErrorKind::NotFound
+                {
+                    cleanup_pending = true;
+                    bytes = bytes.saturating_add(size);
+                }
+                continue;
+            }
             bytes = bytes.saturating_add(size);
             next_sequence = next_sequence.max(sequence.saturating_add(1));
             pending.insert(PendingChunk {
@@ -181,19 +202,28 @@ impl Spool {
                 more_pending = true;
             }
         }
+        if cleanup_through.is_some() && !cleanup_pending {
+            let _ = fs::remove_file(path.join(CLEANUP_MARKER));
+        }
         Ok(Self {
             path,
             bytes,
             next_sequence,
             pending,
             more_pending,
+            cleanup_through: cleanup_through.filter(|_| cleanup_pending),
         })
+    }
+
+    fn rescan(&mut self) -> io::Result<()> {
+        // Failed writes can consume sequences without a committed file.
+        *self = Self::scan(self.path.clone(), self.next_sequence, self.cleanup_through)?;
+        Ok(())
     }
 
     fn next_for_replay(&mut self) -> io::Result<Option<&PendingChunk>> {
         if self.pending.is_empty() && self.more_pending {
-            // Failed writes can consume sequences without a committed file.
-            *self = Self::scan(self.path.clone(), self.next_sequence)?;
+            self.rescan()?;
         }
         // finish_log owns the final PUT. Replaying it here as well would
         // generate an extra empty terminator with a different sequence.
@@ -204,6 +234,9 @@ impl Spool {
 
     fn store(&mut self, sequence: u64, kind: ChunkKind, bytes: &[u8]) -> io::Result<()> {
         let size = bytes.len() as u64;
+        if self.cleanup_through.is_some() && self.bytes.saturating_add(size) > MAX_SPOOL_BYTES {
+            self.rescan()?;
+        }
         if self.bytes.saturating_add(size) > MAX_SPOOL_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::QuotaExceeded,
@@ -217,15 +250,7 @@ impl Spool {
         let name = format!("{sequence:020}.{suffix}");
         let path = self.path.join(name);
         let temporary = self.path.join(format!(".{sequence:020}.{suffix}.tmp"));
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, &path)?;
+        write_atomic(&temporary, &path, bytes)?;
         self.bytes = self.bytes.saturating_add(size);
         // Newly allocated sequences always follow any unindexed files.
         if !self.more_pending && self.pending.len() < MAX_SPOOL_INDEX {
@@ -241,18 +266,31 @@ impl Spool {
         Ok(())
     }
 
-    fn remove_first(&mut self) -> io::Result<()> {
+    fn acknowledge_first(&mut self) -> io::Result<()> {
         let first = self
             .pending
-            .first()
-            .expect("only acknowledged chunks are removed");
-        match fs::remove_file(&first.path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            .pop_first()
+            .expect("only pending chunks are acknowledged");
+        if let Err(error) = fs::remove_file(&first.path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            // Keep the charge until cleanup succeeds. If the directory still
+            // accepts writes, a restart can skip this ACK as well.
+            self.cleanup_through = Some((first.sequence, first.kind));
+            let name = first.path.file_name().expect("spool chunk has a name");
+            let temporary = self
+                .path
+                .join(format!(".{}.ack.tmp", name.to_string_lossy()));
+            if let Err(save_error) = write_atomic(
+                &temporary,
+                &self.path.join(CLEANUP_MARKER),
+                name.as_encoded_bytes(),
+            ) {
+                warn!(error = %save_error, "failed to persist log cleanup position");
+            }
+            return Err(error);
         }
         self.bytes = self.bytes.saturating_sub(first.size);
-        self.pending.pop_first();
         Ok(())
     }
 
@@ -267,7 +305,20 @@ impl Spool {
     }
 }
 
-fn recover_temporary_files(path: &Path) -> io::Result<()> {
+fn write_atomic(temporary: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(temporary, path)
+}
+
+fn recover_temporary_files(path: &Path) -> io::Result<Option<(u64, ChunkKind)>> {
+    let mut cleanup_through = None;
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
@@ -275,6 +326,14 @@ fn recover_temporary_files(path: &Path) -> io::Result<()> {
         }
         let name = entry.file_name();
         let name = name.to_string_lossy();
+        if name == CLEANUP_MARKER {
+            let mut marker = String::new();
+            fs::File::open(entry.path())?
+                .take(64)
+                .read_to_string(&mut marker)?;
+            cleanup_through = parse_name(&marker);
+            continue;
+        }
         let Some(final_name) = name
             .strip_prefix('.')
             .and_then(|name| name.strip_suffix(".tmp"))
@@ -291,7 +350,7 @@ fn recover_temporary_files(path: &Path) -> io::Result<()> {
             fs::rename(entry.path(), final_path)?;
         }
     }
-    Ok(())
+    Ok(cleanup_through)
 }
 
 fn parse_name(name: &str) -> Option<(u64, ChunkKind)> {
@@ -432,7 +491,7 @@ async fn flush_chunk(
     .is_ok()
     {
         *last_acked = Some((sequence, bytes));
-        if let Err(error) = spool.remove_first() {
+        if let Err(error) = spool.acknowledge_first() {
             incomplete.store(true, Ordering::Release);
             warn!(sequence, error = %error, "failed to remove acknowledged log chunk");
         }
@@ -491,10 +550,9 @@ async fn replay_pending(
                 if chunk.kind == ChunkKind::Chunk {
                     *last_acked = Some((sequence, bytes));
                 }
-                if let Err(error) = spool.remove_first() {
+                if let Err(error) = spool.acknowledge_first() {
                     incomplete.store(true, Ordering::Release);
                     warn!(sequence, error = %error, "failed to remove acknowledged log chunk");
-                    break;
                 }
             }
             Err(error) => {
@@ -551,9 +609,14 @@ async fn finish_log(
     .await
     {
         Ok(()) => {
-            if let Err(error) = spool.remove_first() {
+            if let Err(error) = spool.acknowledge_first() {
                 incomplete.store(true, Ordering::Release);
                 warn!(sequence, error = %error, "failed to remove acknowledged log terminator");
+            }
+            if spool.cleanup_through.is_some()
+                && let Err(error) = spool.rescan()
+            {
+                warn!(error = %error, "failed to retry acknowledged log cleanup");
             }
             if spool.is_empty()
                 && let Err(error) = fs::remove_dir(&spool.path)
@@ -686,7 +749,7 @@ mod tests {
             assert!(!spool.is_empty());
             let pending = spool.next_for_replay().unwrap().unwrap();
             assert_eq!(pending.sequence, 2 * i);
-            spool.remove_first().unwrap();
+            spool.acknowledge_first().unwrap();
             if i == 1 {
                 // A newly persisted entry cannot jump ahead of unindexed files.
                 let sequence = spool.allocate_sequence();
@@ -709,13 +772,13 @@ mod tests {
         let last = spool.next_for_replay().unwrap().unwrap();
         assert_eq!(read_bytes(&last.path).unwrap(), b"new");
         assert_eq!(spool.bytes, 3);
-        spool.remove_first().unwrap();
+        spool.acknowledge_first().unwrap();
         let sequence = spool.allocate_sequence();
         spool
             .store(sequence, ChunkKind::Chunk, b"after refill")
             .unwrap();
         assert_eq!(sequence, 2 * count + 3);
-        spool.remove_first().unwrap();
+        spool.acknowledge_first().unwrap();
         assert!(spool.is_empty());
         assert_eq!(spool.bytes, 0);
     }
@@ -730,8 +793,18 @@ mod tests {
         let mut spool = Spool::open(path.clone()).unwrap();
         let error = spool.store(2, ChunkKind::Chunk, b"x").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::QuotaExceeded);
-        spool.remove_first().unwrap();
+        let chunk = path.join("1.chunk");
+        let held = path.join("held");
+        fs::rename(&chunk, &held).unwrap();
+        fs::create_dir(&chunk).unwrap();
+        assert!(spool.acknowledge_first().is_err());
         assert!(spool.is_empty());
+        assert_eq!(spool.bytes, MAX_SPOOL_BYTES);
+        fs::remove_dir(&chunk).unwrap();
+        fs::rename(held, chunk).unwrap();
+        let mut spool = Spool::open(path.clone()).unwrap();
+        assert!(spool.is_empty());
+        assert_eq!(spool.bytes, 0);
         spool.store(2, ChunkKind::Terminator, b"").unwrap();
         let mut spool = Spool::open(path).unwrap();
         assert_eq!(spool.bytes, 0);
@@ -740,8 +813,64 @@ mod tests {
         let terminator = spool.pending.first().unwrap();
         assert_eq!(terminator.kind, ChunkKind::Terminator);
         assert_eq!(terminator.sequence, 2);
-        spool.remove_first().unwrap();
+        spool.acknowledge_first().unwrap();
         assert!(spool.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_acknowledged_chunk_awaiting_cleanup_does_not_block_the_next_upload() {
+        use crate::config::tests::test_config;
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        let spool = temp.path().join("run");
+        fs::create_dir(&spool).unwrap();
+        let first = spool.join("1.chunk");
+        let held = spool.join("held");
+        fs::write(&first, b"first").unwrap();
+        fs::write(spool.join("2.chunk"), b"second").unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(path("/logs"))
+            .respond_with(move |request: &Request| {
+                let sequence = request.headers["tfc-agent-log-sequence"].to_str().unwrap();
+                // Make unlink fail even under root, then return the file to
+                // its original name once the next upload reaches the server.
+                if sequence == "1" && first.is_file() {
+                    fs::rename(&first, &held).unwrap();
+                    fs::create_dir(&first).unwrap();
+                } else if sequence == "2" && held.exists() {
+                    fs::remove_dir(&first).unwrap();
+                    fs::rename(&held, &first).unwrap();
+                }
+                ResponseTemplate::new(200).insert_header("tfc-agent-log-ack", sequence)
+            })
+            .mount(&server)
+            .await;
+        let client = Client::new(test_config(server.uri(), temp.path())).unwrap();
+        let stream = LogStream::new(client, "/logs".to_owned(), spool.clone());
+        stream.finish(Duration::from_secs(5)).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let sent: Vec<_> = requests
+            .iter()
+            .map(|r| {
+                (
+                    r.method.as_str(),
+                    r.headers["tfc-agent-log-sequence"].to_str().unwrap(),
+                    r.body.as_slice(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("PATCH", "1", b"first\x02".as_slice()),
+                ("PATCH", "2", b"second\x02".as_slice()),
+                ("PUT", "2", b"second\x03".as_slice()),
+            ]
+        );
+        assert!(!spool.exists());
     }
 
     #[tokio::test]
