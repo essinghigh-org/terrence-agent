@@ -70,6 +70,10 @@ impl StoredCompletion {
 struct JournalFile {
     manifest: ExecutionManifest,
     state: JournalState,
+    /// Older agents could execute an apply without recording its directory.
+    /// Only a positive marker proves commands could not have started.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    awaiting_work_dir: bool,
     /// Keep the opaque run directory after the completion ACK for an
     /// operator/state-recovery workflow. Older records default to cleanup.
     #[serde(default)]
@@ -84,12 +88,19 @@ pub struct JournalEntry {
     pub manifest: ExecutionManifest,
     pub state: JournalState,
     pub retain_work_dir: bool,
+    awaiting_work_dir: bool,
     completion: Option<CompletionJob>,
 }
 
 impl JournalEntry {
     pub fn completion(&self) -> Option<&CompletionJob> {
         self.completion.as_ref()
+    }
+
+    pub fn apply_may_have_started(&self) -> bool {
+        self.manifest.phase == "apply"
+            && self.state == JournalState::Executing
+            && (!self.awaiting_work_dir || self.manifest.work_dir.is_some())
     }
 
     // Legacy controllers can use one job ID for both phases. Only a fully
@@ -205,6 +216,7 @@ impl Journal {
         let file = JournalFile {
             manifest,
             state: JournalState::Claimed,
+            awaiting_work_dir: false,
             retain_work_dir: false,
             completion: None,
         };
@@ -246,6 +258,7 @@ impl Journal {
         let entry = JournalEntry {
             manifest,
             state: entry.state,
+            awaiting_work_dir: false,
             retain_work_dir,
             completion: entry.completion.clone(),
         };
@@ -345,6 +358,10 @@ impl Journal {
         let file = JournalFile {
             manifest: entry.manifest.clone(),
             state,
+            // bind_work_dir clears this marker in the same atomic write
+            // that publishes the directory, before the runner can proceed.
+            awaiting_work_dir: state == JournalState::Executing
+                && entry.manifest.work_dir.is_none(),
             retain_work_dir: entry.retain_work_dir,
             completion,
         };
@@ -357,6 +374,7 @@ impl Journal {
         Ok(JournalEntry {
             manifest: file.manifest,
             state: file.state,
+            awaiting_work_dir: file.awaiting_work_dir,
             retain_work_dir: file.retain_work_dir,
             completion: file
                 .completion
@@ -788,6 +806,7 @@ mod tests {
             let record = JournalFile {
                 manifest: job,
                 state: JournalState::CleanupDone,
+                awaiting_work_dir: false,
                 retain_work_dir: false,
                 completion: None,
             };

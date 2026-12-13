@@ -99,7 +99,7 @@ The local `/doctor` endpoint is a non-failing health snapshot; use the
 
 ## Interrupted jobs
 
-Each job records its private work directory in the journal before running any commands. If an apply stops before reporting completion, the agent preserves that directory and reports that state recovery is required when it has a valid lease. Stop any surviving process and reconcile local state with the workspace before starting another run. Older journal entries may lack a directory path.
+Each job records its private work directory in the journal before running any commands. If the agent restarts before recording the directory, it reports that the apply never started. If the agent stops after recording the directory and before reporting completion, it keeps the directory and requests state recovery when it has a valid lease. Stop any surviving process and reconcile local state with the workspace before starting another run. An older execution record may lack both a path and proof that no commands ran. The agent still requests recovery in that case.
 
 Some older controllers use one job ID for both plan and apply. The same agent can advance that job to apply once the plan is acknowledged and cleaned up. A different run, a stale lease or a repeated apply cannot restart the job.
 
@@ -121,7 +121,7 @@ Frozen policy sources, the private receipt key and owner captures stay outside t
 
 An apply failure can occur after resources change. The agent captures state into separate trusted storage and reports failure without claiming rollback. If completion or state publication fails, it retains the work directory and durable completion journal. An expired or canceled admitted native apply holds the server's workspace lock until state recovery is acknowledged. Stop the old execution and recover its retained state before using the existing operator recovery/force-unlock workflow; the agent does not automatically rerun that apply.
 
-After abrupt native-agent death, restart preserves the journal's `work_dir` and reports that recovery is required. Wait for the old native cgroup to be empty. Recover `terraform.tfstate` from that directory (beneath the configured workspace working directory, if any). The original owning agent may submit the retained raw JSON state through `PUT /api/agent/status`, authenticated with its agent token and `tfc-agent-id`, using the original fencing token:
+After an interruption during a native apply, restart preserves the journal's `work_dir` and reports that recovery is required. Wait for the old native cgroup to be empty. Recover `terraform.tfstate` from that directory (beneath the configured workspace working directory, if any). The original owning agent may submit the retained raw JSON state through `PUT /api/agent/status`, authenticated with its agent token and `tfc-agent-id`, using the original fencing token:
 
 ```json
 {

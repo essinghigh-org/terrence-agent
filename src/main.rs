@@ -451,15 +451,15 @@ async fn finish_journal_entry(
         JournalState::CompletionAcked => entry,
         JournalState::CleanupDone | JournalState::RecoveryRequired => return Ok(()),
         JournalState::Claimed | JournalState::Executing => {
-            // A process restart can leave only the execution marker behind.
-            // Never replay the stale claim. Any interrupted apply may have
-            // changed resources, including one recorded by an older agent
-            // before it started binding the directory for ordinary applies.
-            let applying = entry.manifest.phase == "apply";
+            // Never execute an interrupted claim again. An apply interrupted
+            // before the runner could start has no state to reconcile.
+            let requires_recovery = entry.apply_may_have_started();
             let completion = CompletionJob {
                 status: "errored",
-                error: Some(if applying {
+                error: Some(if requires_recovery {
                     "Agent restarted during apply. Infrastructure may have changed. Check local state before retrying. No rollback occurred.".to_owned()
+                } else if entry.manifest.phase == "apply" {
+                    "The agent restarted before it could run the apply.".to_owned()
                 } else {
                     "agent restarted before durable completion".to_owned()
                 }),
@@ -481,7 +481,7 @@ async fn finish_journal_entry(
                     provenance_digest: None,
                     log_incomplete: None,
                     state_recovered: false,
-                    state_recovery_required: applying,
+                    state_recovery_required: requires_recovery,
                     apply_error: None,
                     state_recovery_error: None,
                     lifecycle: Some("agent_restarted".to_owned()),
@@ -494,7 +494,7 @@ async fn finish_journal_entry(
                 &entry,
                 &completion,
                 entry.manifest.work_dir.clone(),
-                applying,
+                requires_recovery,
             )?;
             acknowledge_journal_completion(client, journal, &pending, metrics).await?
         }

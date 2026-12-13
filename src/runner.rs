@@ -2699,6 +2699,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_during_busy_status_distinguishes_unstarted_applies_from_legacy_records() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        let server = MockServer::start().await;
+        let config = test_config(server.uri(), temp.path());
+        let client = Client::new(config.clone()).unwrap();
+        let runner = Runner::new(client.clone());
+        let metrics = Metrics::new();
+        let shutdown = CancellationToken::new();
+        let mut payload = test_payload("job-1", "run-1");
+        payload.phase = Phase::Apply;
+        payload.data.operation = "apply".to_owned();
+        payload.data.fencing_token = 7;
+        payload.apply = payload.plan.take();
+        Mock::given(method("POST"))
+            .and(path("/api/agent/register"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id":"agent-1", "agent_pool_id":"pool-1"
+            })))
+            .mount(&server)
+            .await;
+        client.register().await.unwrap();
+        Mock::given(method("GET"))
+            .and(path("/api/agent/jobs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&payload))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let busy = Mock::given(method("PUT"))
+            .and(path("/api/agent/status"))
+            .and(body_partial_json(json!({"status":"busy"})))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let journal = Journal::open(temp.path()).unwrap();
+        tokio::select! {
+            _ = busy.wait_until_satisfied() => {}
+            result = crate::poll_once(&client, &runner, &journal, &config, &metrics, &shutdown) =>
+                panic!("job did not pause while reporting busy: {result:?}"),
+            _ = time::sleep(Duration::from_secs(5)) => panic!("agent never reported busy"),
+        }
+        drop(busy);
+        // Older agents could execute without binding a directory, even with
+        // the same fingerprint format. Replay both records against the API.
+        let record = fs::read_dir(temp.path().join("journal"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let original = fs::read(&record).unwrap();
+        let legacy = json!({
+            "manifest": ExecutionManifest::from_payload(&payload).unwrap(),
+            "state": "executing", "retain_work_dir": false
+        });
+        Mock::given(method("PUT"))
+            .and(path("/api/agent/status"))
+            .and(body_partial_json(json!({"status":"idle"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(2)
+            .mount(&server)
+            .await;
+        for (bytes, recovery) in [
+            (serde_json::to_vec(&legacy).unwrap(), true),
+            (original, false),
+        ] {
+            fs::write(&record, bytes).unwrap();
+            let reopened = Journal::open(temp.path()).unwrap();
+            assert_eq!(
+                crate::poll_once(&client, &runner, &reopened, &config, &metrics, &shutdown)
+                    .await
+                    .unwrap(),
+                crate::PollResult::Idle
+            );
+            let requests = server.received_requests().await.unwrap();
+            let body: Value = requests.last().unwrap().body_json().unwrap();
+            let job = &body["job"];
+            assert_eq!(job["status"], "errored");
+            assert_eq!(job["data"]["fencing_token"], 7);
+            assert_eq!(job["data"]["operation"], "apply");
+            assert_eq!(job["data"]["state_recovery_required"], recovery);
+            assert_eq!(
+                job["error"].as_str().unwrap().contains("Check local state"),
+                recovery
+            );
+            let stored = reopened.claim(&payload).unwrap();
+            assert_eq!(stored.state, crate::journal::JournalState::CleanupDone);
+            assert_eq!(stored.retain_work_dir, recovery);
+            assert!(reopened.unfinished().unwrap().is_empty());
+        }
+        server.verify().await;
+    }
+
+    #[tokio::test]
     async fn interrupted_apply_reports_recovery_and_keeps_local_state_after_ack() {
         use wiremock::matchers::{body_partial_json, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
