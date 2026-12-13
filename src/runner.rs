@@ -149,6 +149,10 @@ impl JobDeadline {
             .filter(|remaining| !remaining.is_zero())
             .ok_or_else(|| anyhow!("job execution deadline exceeded during {stage}"))
     }
+
+    fn expires_at(self) -> time::Instant {
+        time::Instant::from_std(self.deadline)
+    }
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -986,6 +990,9 @@ impl Runner {
                     }
                     deadline.remaining("apply")?;
                     begin_standard_apply()?;
+                    // The journal sync itself may consume the last of the
+                    // execution budget; never start a new apply after it.
+                    deadline.remaining("apply dispatch")?;
                 } else {
                     let init_args = vec![
                         "init".to_owned(),
@@ -1538,12 +1545,12 @@ impl Runner {
         let mut command =
             self.sandbox
                 .choose_command(&self.config, binary, args, cwd, work_dir, environment)?;
+        deadline.remaining("IaC command")?;
         let mut child = command.spawn().context("spawn IaC command")?;
         let stdout = child.stdout.take().context("capture command stdout")?;
         let stderr = child.stderr.take().context("capture command stderr")?;
         let stdout_task = tokio::spawn(read_to_log(stdout, logs.clone()));
         let stderr_task = tokio::spawn(read_to_log(stderr, logs.clone()));
-        let timeout = deadline.remaining("IaC command")?;
         enum WaitOutcome {
             Exited(std::process::ExitStatus),
             Canceled(CancelReason),
@@ -1557,7 +1564,9 @@ impl Runner {
             _ = control.force_shutdown.cancelled() => WaitOutcome::Canceled(CancelReason::ForceShutdown),
             _ = control.remote.cancelled() => WaitOutcome::Canceled(CancelReason::Remote),
             _ = control.shutdown.cancelled() => WaitOutcome::Canceled(CancelReason::Shutdown),
-            _ = time::sleep(timeout) => WaitOutcome::TimedOut,
+            // Once a child exists, an already-expired deadline must go
+            // through termination, not an early return.
+            _ = time::sleep_until(deadline.expires_at()) => WaitOutcome::TimedOut,
         };
         let status = match outcome {
             WaitOutcome::Exited(status) => status,
@@ -1612,6 +1621,7 @@ impl Runner {
             work_dir,
             environment,
         )?;
+        deadline.remaining("Terraform state pull")?;
         let mut child = command.spawn().context("spawn terraform state pull")?;
         let stdout = child.stdout.take().context("capture state stdout")?;
         let stderr = child.stderr.take().context("capture state stderr")?;
@@ -1621,7 +1631,6 @@ impl Runner {
             MAX_STATE_BYTES,
         ));
         let stderr_task = tokio::spawn(read_limited_async(stderr, 1 << 20));
-        let timeout = deadline.remaining("Terraform state pull")?;
         let mut command_error = None;
         enum WaitOutcome {
             Exited(std::io::Result<std::process::ExitStatus>),
@@ -1633,7 +1642,7 @@ impl Runner {
             _ = control.force_shutdown.cancelled() => WaitOutcome::Canceled(CancelReason::ForceShutdown),
             _ = control.remote.cancelled() => WaitOutcome::Canceled(CancelReason::Remote),
             _ = control.shutdown.cancelled() => WaitOutcome::Canceled(CancelReason::Shutdown),
-            _ = time::sleep(timeout) => WaitOutcome::TimedOut,
+            _ = time::sleep_until(deadline.expires_at()) => WaitOutcome::TimedOut,
         };
         let status = match outcome {
             WaitOutcome::Exited(status) => match status {
@@ -1716,12 +1725,12 @@ impl Runner {
             work_dir,
             environment,
         )?;
+        deadline.remaining("JSON capture command")?;
         let mut child = command.spawn().context("spawn JSON capture command")?;
         let stdout = child.stdout.take().context("capture JSON stdout")?;
         let stderr = child.stderr.take().context("capture JSON stderr")?;
         let stdout_task = tokio::spawn(read_limited_async(stdout, MAX_CAPTURE_BYTES));
         let stderr_task = tokio::spawn(read_limited_async(stderr, 1 << 20));
-        let timeout = deadline.remaining("JSON capture command")?;
         enum WaitOutcome {
             Exited(std::process::ExitStatus),
             Canceled(CancelReason),
@@ -1735,7 +1744,7 @@ impl Runner {
             _ = control.force_shutdown.cancelled() => WaitOutcome::Canceled(CancelReason::ForceShutdown),
             _ = control.remote.cancelled() => WaitOutcome::Canceled(CancelReason::Remote),
             _ = control.shutdown.cancelled() => WaitOutcome::Canceled(CancelReason::Shutdown),
-            _ = time::sleep(timeout) => WaitOutcome::TimedOut,
+            _ = time::sleep_until(deadline.expires_at()) => WaitOutcome::TimedOut,
         };
         let status = match outcome {
             WaitOutcome::Exited(status) => status,
@@ -2440,6 +2449,186 @@ mod tests {
         assert_eq!(control.reason(), Some(CancelReason::Remote));
         control.force_shutdown.cancel();
         assert_eq!(control.reason(), Some(CancelReason::ForceShutdown));
+    }
+
+    #[tokio::test]
+    async fn command_deadlines_skip_expired_launches_and_reap_running_children() {
+        let temp = tempdir().unwrap();
+        let work = temp.path().join("work");
+        fs::create_dir(&work).unwrap();
+        let client = Client::new(test_config("https://example.test", temp.path())).unwrap();
+        let runner = Runner::new(client.clone());
+        let log_stream = LogStream::new(client, "/logs".to_owned(), temp.path().join("logs"));
+        let control = ExecutionControl {
+            remote: CancellationToken::new(),
+            shutdown: CancellationToken::new(),
+            force_shutdown: CancellationToken::new(),
+        };
+        let binary = Path::new("/bin/sh");
+        let marker = work.join("launched");
+        let args = ["-c", "printf %s \"$$\" > launched; exec /bin/sleep 60"];
+        let owned_args = args.map(str::to_owned);
+        let expired = JobDeadline {
+            deadline: Instant::now(),
+        };
+
+        assert!(
+            runner
+                .run_streamed(
+                    binary,
+                    &owned_args,
+                    &work,
+                    &work,
+                    &[],
+                    &log_stream.writer(),
+                    expired,
+                    &control
+                )
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("deadline")
+        );
+        assert!(
+            runner
+                .capture_state_file(
+                    binary,
+                    &args,
+                    &work,
+                    &work,
+                    &[],
+                    expired,
+                    &temp.path().join("state"),
+                    &control
+                )
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("deadline")
+        );
+        assert!(
+            runner
+                .capture_json(binary, &args, &work, &work, &[], expired, &control)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("deadline")
+        );
+        assert!(!marker.exists());
+
+        let active = JobDeadline {
+            deadline: Instant::now() + Duration::from_secs(1),
+        };
+        let error = runner
+            .run_streamed(
+                binary,
+                &owned_args,
+                &work,
+                &work,
+                &[],
+                &log_stream.writer(),
+                active,
+                &control,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("exceeded the job execution deadline")
+        );
+        let pid: u32 = fs::read_to_string(marker).unwrap().parse().unwrap();
+        assert!(!Path::new("/proc").join(pid.to_string()).exists());
+    }
+
+    #[tokio::test]
+    async fn standard_apply_handoff_that_exhausts_deadline_does_not_dispatch() {
+        let temp = tempdir().unwrap();
+        let client = Client::new(test_config("https://example.test", temp.path())).unwrap();
+        let runner = Runner::new(client.clone());
+        let logs = LogStream::new(client, "/logs".to_owned(), temp.path().join("logs"));
+        let control = ExecutionControl {
+            remote: CancellationToken::new(),
+            shutdown: CancellationToken::new(),
+            force_shutdown: CancellationToken::new(),
+        };
+        let directory = RunDirectory::create(temp.path()).unwrap();
+        let work = directory.path();
+        let executable = temp.path().join("engine");
+        fs::write(&executable, b"#!/bin/sh\n: > dispatched\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let plan_file = work.join("tfplan");
+        fs::write(&plan_file, b"saved-plan").unwrap();
+
+        let mut payload = test_payload("job-1", "run-1");
+        payload.phase = Phase::Apply;
+        payload.data.operation = "apply".to_owned();
+        payload.data.fencing_token = 7;
+        payload.apply = payload.plan.take();
+        let preparation = Preparation {
+            config_digest: None,
+            manifest_digest: None,
+            manifest: Some(ProvenanceManifest {
+                schema_version: 2,
+                job_id: payload.job_id.clone(),
+                run_id: payload.data.run_id.clone(),
+                phase: "plan".to_owned(),
+                status: "finished".to_owned(),
+                agent: runner.agent_metadata(),
+                tool: runner.tool_metadata("terraform", "", &executable).unwrap(),
+                config_digest: String::new(),
+                lock_file_digest: None,
+                plan_digest: Some(file_digest(&plan_file).unwrap()),
+                snapshot_digest: Some(snapshot_digest(work).unwrap()),
+                provider_digests: Default::default(),
+                working_directory: String::new(),
+                cli_args: Vec::new(),
+                environment: Vec::new(),
+                sandbox: runner.sandbox_metadata(),
+                input_state_digest: None,
+                output_state_digest: None,
+                source_manifest_digest: None,
+                started_at: 0,
+                completed_at: 1,
+            }),
+        };
+        let journal = Journal::open(temp.path()).unwrap();
+        let claimed = journal.claim(&payload).unwrap();
+        let executing = journal.mark_executing(&claimed).unwrap();
+        journal.bind_work_dir(&executing.manifest, work).unwrap();
+        let deadline = JobDeadline::parse("1s").unwrap();
+        let result = runner
+            .execute_phase(
+                &payload,
+                payload.container().unwrap(),
+                work,
+                work,
+                &executable,
+                &[],
+                &preparation,
+                None,
+                logs.writer(),
+                deadline,
+                &control,
+                || {
+                    journal.begin_standard_apply(&executing.manifest, work)?;
+                    // Model a slow durability barrier after clearing preparation.
+                    std::thread::sleep(deadline.deadline.saturating_duration_since(Instant::now()));
+                    Ok(())
+                },
+            )
+            .await;
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("during apply dispatch")
+        );
+        assert!(!work.join("dispatched").exists());
+        let reopened = Journal::open(temp.path()).unwrap();
+        assert!(reopened.claim(&payload).unwrap().apply_may_have_started());
     }
 
     #[tokio::test]
