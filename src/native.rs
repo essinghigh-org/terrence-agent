@@ -221,14 +221,7 @@ pub fn trust_certificates() -> Result<Vec<reqwest::Certificate>> {
         return Ok(Vec::new());
     };
     let bytes = bounded(&pin.path, 1024 * 1024)?;
-    if bytes.windows(11).any(|w| w == b"PRIVATE KEY") {
-        bail!("native trust bundle must contain public certificates only");
-    }
-    let certificates = reqwest::Certificate::from_pem_bundle(&bytes)?;
-    if certificates.is_empty() {
-        bail!("native trust bundle contains no certificates");
-    }
-    Ok(certificates)
+    crate::config::public_certificates(&bytes).context("load native trust bundle")
 }
 fn runtime_identity(runtime: &Runtime) -> Result<String> {
     let mut m = BTreeMap::new();

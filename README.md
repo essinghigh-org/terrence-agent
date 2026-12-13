@@ -40,6 +40,7 @@ directly.
 | Variable | Default | Purpose |
 |---|---|---|
 | `TERRENCE_ADDRESS` | `https://terraform.example.com` | Terrence API base URL |
+| `TERRENCE_AGENT_CA_FILE` | unset | PEM certificate bundle for the Terrence origin and its artifacts |
 | `TERRENCE_AGENT_TOKEN` | required | Agent pool token |
 | `TERRENCE_AGENT_TOKEN_FILE` | unset | Read the agent token from a file (recommended for Secret/credential mounts) |
 | `TERRENCE_AGENT_NAME` | hostname | Registered agent name |
@@ -66,6 +67,16 @@ directly.
 `TFC_AGENT_SINGLE`, and `TFC_AGENT_LOG_LEVEL` are accepted as legacy
 compatibility aliases for migration convenience. The wire protocol remains
 Terrence's protocol.
+
+If your home lab uses a private certificate authority, mount its public
+CA certificate read-only and set `TERRENCE_AGENT_CA_FILE` to that path.
+Use the HTTPS hostname on the certificate. The bundle can contain multiple
+certificates for rotation and must fit in 1 MiB. Keep private keys off the
+agent. Restart the agent after updating the file. Third-party downloads keep
+their existing trust settings.
+
+Run `terrence-agent check-config` to validate the bundle and
+`terrence-agent connectivity-test` to check the controller’s certificate.
 
 Never put the token in a command line or a checked-in manifest. Mount it as a
 0600/0440 file and set `TERRENCE_AGENT_TOKEN_FILE`; the file is read at startup
@@ -95,6 +106,8 @@ Some older controllers use one job ID for both plan and apply. The same agent ca
 ### Measuring idle polling
 
 The agent scans the journal when it starts. After an empty scan it can skip reloading completed records until the directory changes or 15 minutes pass. Local writes invalidate the result even on filesystems with coarse timestamps. Pending completions always stay on the retry path.
+
+The TLS integration test uses the OpenSSL 3 command-line tools to issue a temporary certificate and serve it on loopback.
 
 Run `cargo test --release --locked -- idle_poll_benchmark --ignored --nocapture` to create 5,000 synthetic completed records in temporary storage and time 15 idle checks. Five alternating release-build trials on Linux with tmpfs measured a median of 16.72 ms per unchanged check before this change and 0.33 µs after it. Initial discovery still took about 20 ms. These timings cover local journal work only. The agent's polling interval and network traffic are unchanged.
 

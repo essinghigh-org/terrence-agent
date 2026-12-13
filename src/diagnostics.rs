@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use reqwest::Url;
 use serde::Serialize;
 
+use crate::client::control_builder;
 use crate::config::Config;
 use crate::sandbox::Sandbox;
 
@@ -178,7 +179,7 @@ async fn connectivity_test() -> Result<()> {
     let addresses = resolve_host(host, port)?;
     println!("dns: {host}:{port} -> {}", format_addresses(&addresses));
 
-    let client = reqwest::Client::builder()
+    let client = control_builder(&config)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
         .build()
@@ -224,7 +225,7 @@ async fn doctor(args: &[String]) -> Result<()> {
     if !offline {
         checks.push(tls_check(&config.address));
         checks.push(dns_check(&config.address));
-        checks.push(control_plane_check(&config.address).await);
+        checks.push(control_plane_check(&config).await);
     } else {
         checks.push(Check {
             name: "network".to_owned(),
@@ -283,6 +284,11 @@ fn parse_doctor_args(args: &[String]) -> Result<(Option<PathBuf>, bool)> {
 }
 
 fn validate_config(config: &Config) -> Result<()> {
+    if !config.control_roots.is_empty() {
+        control_builder(config)
+            .build()
+            .context("validate TERRENCE_AGENT_CA_FILE")?;
+    }
     let parsed = Url::parse(&config.address).context("parse TERRENCE_ADDRESS")?;
     if parsed.host_str().is_none() {
         bail!("TERRENCE_ADDRESS has no host");
@@ -594,8 +600,8 @@ fn tls_check(address: &str) -> Check {
     }
 }
 
-async fn control_plane_check(address: &str) -> Check {
-    let client = match reqwest::Client::builder()
+async fn control_plane_check(config: &Config) -> Check {
+    let client = match control_builder(config)
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .build()
@@ -610,7 +616,7 @@ async fn control_plane_check(address: &str) -> Check {
         }
     };
     let started = Instant::now();
-    match client.get(address).send().await {
+    match client.get(&config.address).send().await {
         Ok(response) => Check {
             name: "control plane".to_owned(),
             ok: true,

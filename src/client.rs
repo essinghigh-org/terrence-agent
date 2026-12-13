@@ -181,7 +181,7 @@ impl ClientError {
     }
 }
 
-fn native_tls(
+fn add_roots(
     mut builder: reqwest::ClientBuilder,
     certificates: &[reqwest::Certificate],
 ) -> reqwest::ClientBuilder {
@@ -189,6 +189,12 @@ fn native_tls(
         builder = builder.add_root_certificate(certificate.clone());
     }
     builder
+}
+
+/// The operator's CA is scoped to the controller, including its artifact
+/// paths. Never extend that trust to third-party releases or storage hosts.
+pub(crate) fn control_builder(config: &Config) -> reqwest::ClientBuilder {
+    add_roots(reqwest::Client::builder(), &config.control_roots).redirect(Policy::none())
 }
 
 impl Client {
@@ -215,13 +221,12 @@ impl Client {
             env_u64("TERRENCE_AGENT_ARTIFACT_IDLE_TIMEOUT_MS", 30_000)?.clamp(1_000, 600_000),
         );
         let extra_roots = crate::native::trust_certificates()?;
-        let control_http = native_tls(reqwest::Client::builder(), &extra_roots)
-            .redirect(Policy::none())
+        let control_http = add_roots(control_builder(&config), &extra_roots)
             .user_agent(format!("terrence-agent/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(CONTROL_CONNECT_TIMEOUT)
             .timeout(MAX_REQUEST_TIMEOUT)
             .build()?;
-        let artifact_http = native_tls(reqwest::Client::builder(), &extra_roots)
+        let artifact_http = add_roots(reqwest::Client::builder(), &extra_roots)
             .redirect(Policy::none())
             .user_agent(format!("terrence-agent/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(CONTROL_CONNECT_TIMEOUT)
@@ -1032,8 +1037,13 @@ impl Client {
                 value: url_label_url(artifact.as_url()),
                 reason: "URL must include a host".to_owned(),
             })?;
+        let control = same_origin(artifact.as_url(), &self.base_url);
         if literal_ip(host).is_some() {
-            return Ok(self.artifact_http.clone());
+            return Ok(if control {
+                self.control_http.clone()
+            } else {
+                self.artifact_http.clone()
+            });
         }
         let port = artifact
             .as_url()
@@ -1042,7 +1052,7 @@ impl Client {
                 host: host.to_owned(),
                 reason: "URL has no known port".to_owned(),
             })?;
-        let key = format!("{host}:{port}:{address}");
+        let key = format!("{control}:{host}:{port}:{address}");
         if let Some(client) = self
             .artifact_clients
             .lock()
@@ -1055,8 +1065,12 @@ impl Client {
         {
             return Ok(client);
         }
-        let client = native_tls(reqwest::Client::builder(), &self.extra_roots)
-            .redirect(Policy::none())
+        let builder = if control {
+            control_builder(&self.config)
+        } else {
+            reqwest::Client::builder().redirect(Policy::none())
+        };
+        let client = add_roots(builder, &self.extra_roots)
             .user_agent(format!("terrence-agent/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(CONTROL_CONNECT_TIMEOUT)
             .timeout(MAX_REQUEST_TIMEOUT)
@@ -1863,6 +1877,97 @@ mod tests {
             url_label("https://objects.example.test/snapshot.tgz?X-Amz-Signature=secret#fragment"),
             "/snapshot.tgz"
         );
+    }
+
+    #[tokio::test]
+    async fn controller_ca_is_not_trusted_for_a_different_artifact_origin() {
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::process::Command;
+
+        // Use an ephemeral certificate and port. Both origins present the
+        // very same certificate so only the scope of trust changes.
+        let dir = tempdir().unwrap();
+        let cert = dir.path().join("cert.pem");
+        let key = dir.path().join("key.pem");
+        let openssl = |command: &str| {
+            let mut process = Command::new("openssl");
+            process
+                .current_dir(dir.path())
+                .args(command.split_whitespace())
+                .kill_on_drop(true);
+            process
+        };
+        let issue = openssl(
+            "req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1
+             -subj /CN=localhost -addext basicConstraints=CA:FALSE
+             -addext subjectAltName=IP:127.0.0.1,DNS:localhost -out cert.pem -keyout key.pem",
+        )
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            issue.status.success(),
+            "{}",
+            String::from_utf8_lossy(&issue.stderr)
+        );
+        let mut server = openssl("s_server -accept 127.0.0.1:0 -www -cert cert.pem -key key.pem")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+        let port = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if let Some(address) = line.strip_prefix("ACCEPT ") {
+                    return address.parse::<std::net::SocketAddr>().unwrap().port();
+                }
+            }
+            panic!("TLS fixture did not start")
+        })
+        .await
+        .unwrap();
+        let root = std::fs::read(cert).unwrap();
+        let mut mixed = root.clone();
+        mixed.extend(std::fs::read(key).unwrap());
+        assert!(crate::config::public_certificates(&mixed).is_err());
+        let hosts = ["127.0.0.1", "localhost"];
+        for host in hosts {
+            let origin = format!("https://{host}:{port}");
+            let mut config = test_config(&origin, dir.path());
+            config.control_roots = crate::config::public_certificates(&root).unwrap();
+            let client = Client::new(config).unwrap();
+            let control = client
+                .control_http
+                .get(&origin)
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await
+                .unwrap();
+            assert!(control.status().is_success());
+            control.bytes().await.unwrap();
+            for target in hosts {
+                let url = format!("https://{target}:{port}");
+                let artifact = client.resolve_url(&url).unwrap();
+                let http = client
+                    .artifact_http_for(&artifact, [127, 0, 0, 1].into())
+                    .unwrap();
+                let result = http.get(&url).timeout(Duration::from_secs(3)).send().await;
+                if host == target {
+                    result
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap()
+                        .bytes()
+                        .await
+                        .unwrap();
+                } else {
+                    assert!(result.unwrap_err().is_connect());
+                }
+            }
+        }
+        server.kill().await.unwrap();
     }
 
     #[tokio::test]

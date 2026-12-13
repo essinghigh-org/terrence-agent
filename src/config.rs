@@ -1,7 +1,7 @@
 use std::env;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use url::Url;
 
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 /// A token that does not reveal its value through formatting or debug output.
 #[derive(Clone)]
@@ -68,6 +68,7 @@ impl WorkloadType {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub address: String,
+    pub control_roots: Vec<reqwest::Certificate>,
     pub token: SecretString,
     pub token_file: Option<PathBuf>,
     pub display_name: String,
@@ -179,6 +180,11 @@ impl Config {
 
         Ok(Self {
             address,
+            control_roots: env_value(&["TERRENCE_AGENT_CA_FILE"])
+                .map(|path| read_control_ca(Path::new(&path)))
+                .transpose()
+                .context("load TERRENCE_AGENT_CA_FILE")?
+                .unwrap_or_default(),
             token,
             token_file,
             display_name,
@@ -276,6 +282,36 @@ fn parse_accept_values(value: &str) -> Result<Vec<WorkloadType>> {
         }
     }
     Ok(parsed)
+}
+
+fn read_control_ca(path: &Path) -> Result<Vec<reqwest::Certificate>> {
+    const MAX_BYTES: u64 = 1024 * 1024;
+    // Follow the symlinks used by mounted config volumes. Validate the
+    // opened file, including a limit in case it grows while being read.
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = options.read(true).open(path)?;
+    if !file.metadata()?.is_file() {
+        bail!("controller CA bundle must be a regular file");
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        bail!("controller CA bundle exceeds 1 MiB");
+    }
+    public_certificates(&bytes)
+}
+
+pub(crate) fn public_certificates(bytes: &[u8]) -> Result<Vec<reqwest::Certificate>> {
+    if bytes.windows(11).any(|w| w == b"PRIVATE KEY") {
+        bail!("trust bundle must contain public certificates only");
+    }
+    let certificates = reqwest::Certificate::from_pem_bundle(bytes)?;
+    if certificates.is_empty() {
+        bail!("trust bundle contains no certificates");
+    }
+    Ok(certificates)
 }
 
 pub(crate) fn validate_address(value: &str, allow_insecure_http: bool) -> Result<Url> {
@@ -677,6 +713,7 @@ pub(crate) mod tests {
     pub(crate) fn test_config(address: impl Into<String>, data_dir: &Path) -> Config {
         Config {
             address: address.into(),
+            control_roots: Vec::new(),
             token: SecretString::new("agent-test").unwrap(),
             token_file: None,
             display_name: "test".to_owned(),
