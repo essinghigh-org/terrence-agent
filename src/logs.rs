@@ -641,12 +641,22 @@ impl SpoolWriter {
             None => {
                 let (sequence, bytes) =
                     last_acked.unwrap_or_else(|| (self.spool.allocate_sequence(), Vec::new()));
-                self.spool.store(sequence, ChunkKind::Terminator, &bytes)?;
+                if let Err(error) = self.spool.store(sequence, ChunkKind::Terminator, &bytes) {
+                    // A read-only spool may still hold the exact payload of
+                    // the last ACK. The PUT repeats it with the same sequence,
+                    // so losing write access need not prevent finalization.
+                    if self.spool.cleanup_through != Some((sequence, ChunkKind::Chunk)) {
+                        return Err(error.into());
+                    }
+                    warn!(sequence, %error, "reusing acknowledged log chunk for final PUT");
+                }
                 (sequence, bytes)
             }
         };
         self.upload(sequence, ChunkKind::Terminator, bytes).await?;
-        self.acknowledge(sequence);
+        if !self.spool.is_empty() {
+            self.acknowledge(sequence);
+        }
         if self.spool.cleanup_through.is_some() {
             self.spool.rescan()?;
         }
@@ -846,6 +856,7 @@ mod tests {
         let temp = tempdir().unwrap();
         let spool = temp.path().join("run");
         fs::create_dir(&spool).unwrap();
+        let dir = spool.clone();
         let first = spool.join("1.chunk");
         let held = spool.join("held");
         fs::write(&first, b"first").unwrap();
@@ -863,6 +874,11 @@ mod tests {
                 } else if sequence == "2" && held.exists() {
                     fs::remove_dir(&first).unwrap();
                     fs::rename(&held, &first).unwrap();
+                    // Losing write access can prevent both the second unlink
+                    // and creation of a separate terminator file.
+                    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+                } else if request.method == "PUT" {
+                    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
                 }
                 ResponseTemplate::new(200).insert_header("tfc-agent-log-ack", sequence)
             })
