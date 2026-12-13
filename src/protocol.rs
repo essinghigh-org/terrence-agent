@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fmt};
+use std::{borrow::Cow, collections::HashMap, fmt};
 
 use serde::{
     Deserialize, Serialize,
@@ -48,7 +48,7 @@ pub const MAX_PARALLELISM: u32 = 64;
 /// A server-issued identifier that is safe to use in filesystem paths and
 /// HTTP headers.  Keep the validation at the deserialization boundary so no
 /// caller can accidentally use an untrusted identifier before checking it.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct ValidatedId(String);
 
 pub type AgentId = ValidatedId;
@@ -486,6 +486,25 @@ pub struct AgentJobPayload {
 }
 
 impl AgentJobPayload {
+    /// Only an explicit plan job ID permits a different source job. Keep
+    /// the same-job check for controllers that omit the field.
+    pub fn matches_plan_source(&self, run_id: &str, job_id: &str) -> bool {
+        let source = self
+            .data
+            .plan_job_id
+            .as_ref()
+            .map_or(self.job_id.as_str(), ValidatedId::as_str);
+        run_id == self.data.run_id && job_id == source
+    }
+
+    pub fn provider_schemas_url(&self) -> Cow<'_, str> {
+        // Only older servers omit the signed URL, which includes the lease fence.
+        match &self.data.json_provider_schemas_url {
+            Some(url) => Cow::Borrowed(url),
+            None => Cow::Owned(format!("/api/agent/jobs/{}/provider-schemas", self.job_id)),
+        }
+    }
+
     pub fn container(&self) -> anyhow::Result<&JobContainer> {
         match &self.phase {
             Phase::Plan => self
@@ -517,6 +536,9 @@ pub struct JobData {
     #[allow(dead_code)]
     #[serde(deserialize_with = "deserialize_text")]
     pub operation: String,
+    /// A saved plan may have been produced by a separate job of the same run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_job_id: Option<ValidatedId>,
     #[allow(dead_code)]
     #[serde(deserialize_with = "deserialize_id")]
     pub plan_id: String,
@@ -542,6 +564,13 @@ pub struct JobData {
     pub terraform_log_url: String,
     #[serde(deserialize_with = "deserialize_url")]
     pub json_plan_url: String,
+    // This rotating credential must not affect the execution journal fingerprint.
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "deserialize_optional_url_or_empty"
+    )]
+    pub json_provider_schemas_url: Option<String>,
     #[serde(
         default,
         deserialize_with = "deserialize_optional_url_or_empty",
@@ -824,6 +853,43 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(serde_json::from_value::<AgentJobPayload>(too_many).is_err());
+    }
+
+    #[test]
+    fn apply_accepts_only_the_declared_plan_source_of_its_run() {
+        let mut value = payload();
+        value["type"] = json!("apply");
+        value["data"]["operation"] = json!("apply");
+        value["apply"] = value["plan"].take();
+        let legacy = serde_json::from_value::<AgentJobPayload>(value.clone()).unwrap();
+        assert!(legacy.matches_plan_source("run-1", "job-1"));
+        assert!(!legacy.matches_plan_source("run-1", "plan-job"));
+
+        value["data"]["plan_job_id"] = json!("plan-job");
+        let apply = serde_json::from_value::<AgentJobPayload>(value.clone()).unwrap();
+        assert!(apply.matches_plan_source("run-1", "plan-job"));
+        assert!(!apply.matches_plan_source("run-1", "job-1"));
+        assert!(!apply.matches_plan_source("run-2", "plan-job"));
+        value["data"]["plan_job_id"] = json!("../invalid");
+        assert!(serde_json::from_value::<AgentJobPayload>(value).is_err());
+    }
+
+    #[test]
+    fn provider_schemas_use_the_signed_upload_url_when_available() {
+        let mut value = payload();
+        let legacy = serde_json::from_value::<AgentJobPayload>(value.clone()).unwrap();
+        assert_eq!(
+            legacy.provider_schemas_url(),
+            "/api/agent/jobs/job-1/provider-schemas"
+        );
+
+        let url = "https://example.test/schemas?signature=rotating&fencing_token=42";
+        value["data"]["json_provider_schemas_url"] = json!(url);
+        let current = serde_json::from_value::<AgentJobPayload>(value.clone()).unwrap();
+        assert_eq!(current.provider_schemas_url(), url);
+
+        value["data"]["json_provider_schemas_url"] = json!("file:///tmp/schemas");
+        assert!(serde_json::from_value::<AgentJobPayload>(value).is_err());
     }
 
     #[test]

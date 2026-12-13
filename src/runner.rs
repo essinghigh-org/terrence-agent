@@ -820,8 +820,7 @@ impl Runner {
                         .await
                     {
                         Ok(schemas) => {
-                            let path =
-                                format!("/api/agent/jobs/{}/provider-schemas", payload.job_id);
+                            let path = payload.provider_schemas_url();
                             if let Err(error) = self
                                 .await_deadline(
                                     deadline,
@@ -1252,6 +1251,7 @@ impl Runner {
                 }
                 let mut manifest = plan_manifest.clone();
                 manifest.phase = "apply".to_owned();
+                manifest.job_id = payload.job_id.clone();
                 manifest.status = if apply_error.is_some() || state_recovery_required {
                     "errored".to_owned()
                 } else {
@@ -1310,7 +1310,7 @@ impl Runner {
         if manifest.phase != "plan" {
             bail!("execution manifest phase is not plan");
         }
-        if manifest.run_id != payload.data.run_id || manifest.job_id != payload.job_id {
+        if !payload.matches_plan_source(&manifest.run_id, &manifest.job_id) {
             bail!("execution manifest run identity does not match apply job");
         }
         let os = crate::config::operating_system();
@@ -2861,6 +2861,7 @@ mod tests {
                 organization_name: "org".to_owned(),
                 workspace_name: "workspace".to_owned(),
                 operation: "plan".to_owned(),
+                plan_job_id: None,
                 plan_id: "plan".to_owned(),
                 run_id: run_id.to_owned(),
                 iac_binary: Some("terraform".to_owned()),
@@ -2871,6 +2872,7 @@ mod tests {
                 terraform_checksum: String::new(),
                 terraform_log_url: "/logs".to_owned(),
                 json_plan_url: "/json-plan".to_owned(),
+                json_provider_schemas_url: None,
                 state_artifact_url: None,
                 token: "token".to_owned(),
                 timeout: String::new(),

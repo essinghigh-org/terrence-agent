@@ -24,7 +24,6 @@ use anyhow::{Context, Result, bail};
 use client::{Client, ClientError};
 use config::{Config, request_forwarding_enabled};
 use journal::{Journal, JournalEntry, JournalState};
-use manifest::ExecutionManifest;
 use observability::Metrics;
 use protocol::{CompletionData, CompletionJob};
 use runner::Runner;
@@ -315,8 +314,7 @@ async fn poll_once(
         binary = payload.data.iac_binary.as_deref().unwrap_or("terraform"),
         "claimed agent job"
     );
-    let manifest = ExecutionManifest::from_payload(&payload)?;
-    let journal_entry = journal.start(manifest)?;
+    let journal_entry = journal.claim(&payload)?;
     if journal_entry.state != JournalState::Claimed {
         finish_journal_entry(client, runner, journal, journal_entry, metrics, false).await?;
         return Ok(PollResult::Idle);

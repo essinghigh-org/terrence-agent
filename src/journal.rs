@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::manifest::ExecutionManifest;
-use crate::protocol::{CompletionData, CompletionJob};
+use crate::protocol::{AgentJobPayload, CompletionData, CompletionJob};
 
 const JOURNAL_DIR: &str = "journal";
 const JOURNAL_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -121,19 +121,42 @@ impl Journal {
         Ok(journal)
     }
 
+    pub fn claim(&self, payload: &AgentJobPayload) -> Result<JournalEntry> {
+        self.start_claim(ExecutionManifest::from_payload(payload)?, Some(payload))
+    }
+
+    #[cfg(test)]
     pub fn start(&self, manifest: ExecutionManifest) -> Result<JournalEntry> {
+        self.start_claim(manifest, None)
+    }
+
+    fn start_claim(
+        &self,
+        mut manifest: ExecutionManifest,
+        payload: Option<&AgentJobPayload>,
+    ) -> Result<JournalEntry> {
         let path = self.path_for_job(&manifest.job_id);
-        if path.exists() {
+        if path.try_exists()? {
             let mut existing = self.read(&path)?;
+            if let Some(payload) = payload {
+                if !existing.manifest.fingerprint.starts_with("v2:") {
+                    manifest.include_previous_fingerprints(payload)?;
+                }
+            }
             let legacy = existing.manifest.fencing_token == 0
                 && !existing.manifest.native_policy
                 && !manifest.native_policy
                 && manifest.legacy_fingerprint.as_deref()
                     == Some(existing.manifest.fingerprint.as_str());
-            if !legacy
-                && (existing.manifest.fingerprint != manifest.fingerprint
-                    || existing.manifest.fencing_token != manifest.fencing_token
-                    || existing.manifest.native_policy != manifest.native_policy)
+            let previous = manifest.fenced_fingerprint.as_deref()
+                == Some(existing.manifest.fingerprint.as_str());
+            if existing.manifest.job_id != manifest.job_id
+                || existing.manifest.run_id != manifest.run_id
+                || existing.manifest.phase != manifest.phase
+                || existing.manifest.native_policy != manifest.native_policy
+                || (!legacy
+                    && (existing.manifest.fencing_token != manifest.fencing_token
+                        || (!previous && existing.manifest.fingerprint != manifest.fingerprint)))
             {
                 bail!(
                     "job {} has a different execution fingerprint in the local journal",
@@ -143,7 +166,7 @@ impl Journal {
             // Only a claimed record is known to have had no side effects.
             // Adopt its current lease before first execution; all later legacy
             // states retain their original record and are never executed again.
-            if legacy && existing.state == JournalState::Claimed {
+            if (legacy || previous) && existing.state == JournalState::Claimed {
                 existing.manifest = manifest;
                 return self.update(&existing, JournalState::Claimed, None);
             }
@@ -421,6 +444,7 @@ mod tests {
     fn manifest(root: &Path) -> ExecutionManifest {
         ExecutionManifest {
             legacy_fingerprint: None,
+            fenced_fingerprint: None,
             fencing_token: 1,
             native_policy: false,
             job_id: "job-1".to_owned(),
